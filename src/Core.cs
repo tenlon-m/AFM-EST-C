@@ -656,14 +656,14 @@ namespace AfmEst
             catch (Exception ex)
             {
                 try { Process.Start("explorer.exe", "\"" + path + "\""); }
-                catch { Msg.Error("无法打开：\n" + path + "\n\n" + ex.Message); }
+                catch { Msg.Error(Msg.Friendly(ex, "打开") + "\n\n" + path); }
             }
         }
 
         public static void OpenWith(string path)
         {
             try { Process.Start(new ProcessStartInfo("rundll32.exe", "shell32.dll,OpenAs_RunDLL \"" + path + "\"") { UseShellExecute = true }); }
-            catch (Exception ex) { Msg.Error("打开方式失败：" + ex.Message); }
+            catch (Exception ex) { Msg.Error(Msg.Friendly(ex, "打开“打开方式”窗口")); }
         }
 
         public static void ShowProperties(string path)
@@ -691,13 +691,13 @@ namespace AfmEst
         public static void Notepad(string path)
         {
             try { Process.Start(new ProcessStartInfo("notepad.exe", "\"" + path + "\"") { UseShellExecute = false }); }
-            catch (Exception ex) { Msg.Error("无法用记事本打开：" + ex.Message); }
+            catch (Exception ex) { Msg.Error(Msg.Friendly(ex, "用记事本打开")); }
         }
 
         public static void OpenCmd(string dir)
         {
             try { Process.Start(new ProcessStartInfo("cmd.exe", "/k cd /d \"" + dir + "\"") { WorkingDirectory = dir }); }
-            catch (Exception ex) { Msg.Error("无法打开命令提示符：" + ex.Message); }
+            catch (Exception ex) { Msg.Error(Msg.Friendly(ex, "打开命令提示符")); }
         }
 
         public static void OpenPowerShell(string dir)
@@ -718,14 +718,14 @@ namespace AfmEst
                     Process.Start(new ProcessStartInfo("powershell.exe", "-NoExit -Command \"Set-Location -LiteralPath '" + dir.Replace("'", "''") + "'\"")
                     { UseShellExecute = true, WorkingDirectory = dir });
                 }
-                catch (Exception ex) { Msg.Error("无法打开 PowerShell：" + ex.Message); }
+                catch (Exception ex) { Msg.Error(Msg.Friendly(ex, "打开 PowerShell")); }
             }
         }
 
         public static void OpenRecycleBin()
         {
             try { Process.Start(new ProcessStartInfo("shell:RecycleBinFolder") { UseShellExecute = true }); }
-            catch (Exception ex) { Msg.Error("无法打开回收站：" + ex.Message); }
+            catch (Exception ex) { Msg.Error(Msg.Friendly(ex, "打开回收站")); }
         }
 
         // 原生属性对话框（等同 Alt+Enter）
@@ -771,6 +771,87 @@ namespace AfmEst
 
         [System.Runtime.InteropServices.DllImport("shell32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)]
         static extern bool ShellExecuteEx(ref ShellExecuteInfo lpExecInfo);
+
+        // 调用 Shell 动词（如 pintostartscreen），走 Shell.Application 的 InvokeVerb，可靠支持隐藏动词
+        public static bool InvokeShellVerb(string path, string verb)
+        {
+            object shell = null, folder = null, item = null;
+            try
+            {
+                Type t = Type.GetTypeFromProgID("Shell.Application");
+                if (t == null) return false;
+                shell = Activator.CreateInstance(t);
+                string dir = Directory.Exists(path) ? Path.GetDirectoryName(path.TrimEnd('\\')) : Path.GetDirectoryName(path);
+                string name = Directory.Exists(path) ? Path.GetFileName(path.TrimEnd('\\')) : Path.GetFileName(path);
+                if (string.IsNullOrEmpty(dir) || string.IsNullOrEmpty(name)) return false;
+                folder = t.InvokeMember("Namespace", System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { dir });
+                if (folder == null) return false;
+                item = folder.GetType().InvokeMember("ParseName", System.Reflection.BindingFlags.InvokeMethod, null, folder, new object[] { name });
+                if (item == null) return false;
+                item.GetType().InvokeMember("InvokeVerb", System.Reflection.BindingFlags.InvokeMethod, null, item, new object[] { verb });
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("调用系统动词失败(" + verb + "): " + ex.Message);
+                return false;
+            }
+            finally
+            {
+                if (item != null) { try { Marshal.ReleaseComObject(item); } catch { } }
+                if (folder != null) { try { Marshal.ReleaseComObject(folder); } catch { } }
+                if (shell != null) { try { Marshal.ReleaseComObject(shell); } catch { } }
+            }
+        }
+
+        // 右键“固定到开始屏幕”：交给系统自身的动词完成，和资源管理器行为一致
+        public static bool PinToStart(IWin32Window owner, string path)
+        {
+            if (InvokeShellVerb(path, "pintostartscreen")) return true;
+            if (InvokeShellVerb(path, "PinToStartScreen")) return true;
+            Msg.Warn("没能把“" + Path.GetFileName(path.TrimEnd('\\')) + "”固定到“开始”屏幕。\n\n" +
+                     "系统只允许固定应用、快捷方式和文件夹；系统文件、网络位置和部分受保护项目不支持。\n" +
+                     "可以先用「发送到 → 桌面快捷方式」生成快捷方式，再对快捷方式固定。");
+            return false;
+        }
+
+        // 右键“发送到 → 桌面快捷方式”：在桌面生成 .lnk，重名自动加序号
+        public static string DesktopShortcut(string target)
+        {
+            string desktop = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
+            string baseName = Path.GetFileNameWithoutExtension(target.TrimEnd('\\'));
+            if (string.IsNullOrEmpty(baseName)) baseName = "快捷方式";
+            string lnk = Path.Combine(desktop, baseName + " - 快捷方式.lnk");
+            int n = 2;
+            while (File.Exists(lnk))
+            {
+                lnk = Path.Combine(desktop, baseName + " - 快捷方式 (" + n + ").lnk");
+                n++;
+                if (n > 999) break;
+            }
+
+            Type t = Type.GetTypeFromProgID("WScript.Shell");
+            if (t == null) throw new InvalidOperationException("系统缺少 WScript.Shell 组件，无法创建快捷方式。");
+            object shell = Activator.CreateInstance(t);
+            object sc = null;
+            try
+            {
+                sc = t.InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { lnk });
+                if (sc == null) throw new InvalidOperationException("创建快捷方式对象失败。");
+                Type st = sc.GetType();
+                st.InvokeMember("TargetPath", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { target });
+                string work = Directory.Exists(target) ? target : Path.GetDirectoryName(target);
+                if (!string.IsNullOrEmpty(work)) st.InvokeMember("WorkingDirectory", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { work });
+                st.InvokeMember("Description", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { Path.GetFileName(target.TrimEnd('\\')) });
+                st.InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, sc, null);
+            }
+            finally
+            {
+                if (sc != null) { try { Marshal.ReleaseComObject(sc); } catch { } }
+                try { Marshal.ReleaseComObject(shell); } catch { }
+            }
+            return lnk;
+        }
 
         public static void CopyText(string text)
         {
@@ -900,15 +981,106 @@ namespace AfmEst
 
     public static class Msg
     {
-        public static void Info(string text) { MessageBox.Show(text, "AFM-EST", MessageBoxButtons.OK, MessageBoxIcon.Information); }
-        public static void Error(string text) { MessageBox.Show(text, "AFM-EST", MessageBoxButtons.OK, MessageBoxIcon.Error); }
-        public static void Warn(string text) { MessageBox.Show(text, "AFM-EST", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+        // 自检/自动化时置 true：不弹窗，把要说的话记到 SilentLog，便于断言“有没有给出说明”
+        public static bool Silent;
+        public static readonly List<string> SilentLog = new List<string>();
+        static void Note(string kind, string text)
+        {
+            lock (SilentLog) { if (SilentLog.Count < 200) SilentLog.Add("[" + kind + "] " + text); }
+        }
+
+        public static void Info(string text)
+        {
+            if (Silent) { Note("信息", text); return; }
+            MessageBox.Show(text, "AFM-EST", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        public static void Error(string text)
+        {
+            if (Silent) { Note("错误", text); return; }
+            MessageBox.Show(text, "AFM-EST", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        public static void Warn(string text)
+        {
+            if (Silent) { Note("提示", text); return; }
+            MessageBox.Show(text, "AFM-EST", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
 
         public static bool Confirm(string text)
         {
             return MessageBox.Show(text, "AFM-EST", MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.OK;
         }
-        public static bool YesNo(string text) { return MessageBox.Show(text, "AFM-EST", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes; }
+        public static bool YesNo(string text)
+        {
+            if (Silent) { Note("询问", text); return false; }
+            return MessageBox.Show(text, "AFM-EST", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
+        }
+        // 覆盖询问：是=覆盖，否=跳过，取消=不做
+        public static DialogResult AskOverwrite(string text)
+        {
+            if (Silent) { Note("覆盖询问", text); return DialogResult.Cancel; }
+            return MessageBox.Show(text, "AFM-EST", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+        }
+
+        // 把原始异常翻译成用户看得懂、能照着做的一句话；技术细节留在日志里
+        public static string Friendly(Exception ex, string action)
+        {
+            string head = string.IsNullOrEmpty(action) ? "操作失败" : action + "失败";
+            if (ex == null) return head + "：原因不明，详情见日志。";
+            if (ex is OperationCanceledException) return "操作已取消。";
+            int hr = ex.HResult;
+            string m = ex.Message ?? "";
+
+            if (ex is UnauthorizedAccessException || hr == unchecked((int)0x80070005))
+                return head + "：没有权限访问或修改该项目。它可能是只读文件、系统文件，或位于受保护的位置；可去掉“只读”属性，或以管理员身份运行本程序后重试。";
+            if (hr == unchecked((int)0x80070020) || hr == unchecked((int)0x80070021) ||
+                m.IndexOf("being used by another process", StringComparison.OrdinalIgnoreCase) >= 0)
+                return head + "：文件正被其他程序占用。请先关闭占用它的程序，或在右键菜单里选“解除文件占用…”。";
+            if (ex is FileNotFoundException || hr == unchecked((int)0x80070002))
+                return head + "：该项目已经不存在，可能刚被移动或删除。按 F5 刷新后重试。";
+            if (ex is DirectoryNotFoundException || hr == unchecked((int)0x80070003))
+                return head + "：目标文件夹不存在或已被移除。刷新后重新选择目标。";
+            if (ex is PathTooLongException || hr == unchecked((int)0x800700CE))
+                return head + "：路径太长（超过系统 260 字符限制）。请缩短文件夹名，或把项目移动到层级更浅的目录后再试。";
+            if (hr == unchecked((int)0x80070070) || m.IndexOf("disk is full", StringComparison.OrdinalIgnoreCase) >= 0)
+                return head + "：磁盘空间不足。请清理目标磁盘后重试。";
+            if (ex is TimeoutException)
+                return head + "：操作超时。请检查目标是否可访问（例如网络位置是否已断开），然后重试。";
+            var wex = ex as System.Net.WebException;
+            if (wex != null)
+            {
+                if (wex.Status == System.Net.WebExceptionStatus.ConnectFailure || wex.Status == System.Net.WebExceptionStatus.NameResolutionFailure)
+                    return head + "：连不上服务。请确认本地模型服务正在运行（例如命令行执行 ollama serve），并检查“AI 配置”里的地址。";
+                if (wex.Status == System.Net.WebExceptionStatus.Timeout)
+                    return head + "：服务响应超时。模型可能太大或正忙，可换更小的模型，或调大“AI 配置”里的超时时间。";
+                return head + "：服务返回错误（" + Convert.ToInt32(wex.Status) + "）。请确认模型名称正确、服务已启动。";
+            }
+            if (hr == unchecked((int)0x80070483) ||
+                m.IndexOf("No application is associated", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                m.IndexOf("没有应用程序与此操作的指定文件有关联", StringComparison.Ordinal) >= 0 ||
+                m.IndexOf("没有关联的应用程序", StringComparison.Ordinal) >= 0)
+                return head + "：这个文件类型还没有关联的程序。可以右键选“打开方式…”指定一个程序，或用“用记事本打开”查看文本内容。";
+            if (hr == unchecked((int)0x8007007B))
+                return head + "：路径无效（文件名、目录名或卷标语法不正确）。请检查路径里是否有非法字符。";
+            if (hr == unchecked((int)0x80070570))
+                return head + "：文件或目录已损坏，无法读取。可尝试用磁盘检查工具修复后再试。";
+
+            string clean = Clean(m);
+            if (string.IsNullOrEmpty(clean)) clean = "原因不明，详情见日志。";
+            return head + "：" + clean;
+        }
+
+        // 去掉异常文本里对普通用户没意义的技术尾巴
+        static string Clean(string m)
+        {
+            if (string.IsNullOrEmpty(m)) return m;
+            m = m.Replace("\r\n", " ").Replace("\n", " ");
+            int cut = m.IndexOf(" at System.", StringComparison.Ordinal);
+            if (cut > 0) m = m.Substring(0, cut);
+            cut = m.IndexOf("   在 System.", StringComparison.Ordinal);
+            if (cut > 0) m = m.Substring(0, cut);
+            m = m.Trim();
+            return m.Length > 300 ? m.Substring(0, 300) + "…" : m;
+        }
     }
 
     // ---------------------------------------------------------------- formatting & files

@@ -17,6 +17,8 @@ namespace AfmEst
         public FilePane RightPane;
         public FilePane ActivePane;
         public string StartPath;
+        public string LeftStartPath;   // --left <路径>：启动时左窗格进入该目录（截图/回归用）
+        public string RightStartPath;  // --right <路径>：启动时右窗格进入该目录
         public string TabToShow;
         public string PreviewPath;
         public string SelectAfterShow;   // --select <路径>：启动后选中该项（截图/演示用）
@@ -29,6 +31,11 @@ namespace AfmEst
         public string XferDest;
         public bool XferMove;
         public string NavSyncPath;     // --navsync <路径>：诊断导航定位
+        public string FileMenuPath;    // --filemenu <路径>：打印右键菜单项（验证“发送到/固定到开始”）
+        public string LiveSyncPath;    // --livesync <目录>：验证外部改动后窗格与导航自动刷新
+        public string AiUiQuestion;    // --ai-ui <问题>：在真实界面里提问，验证能否看到回答
+        public string PasteTestPath;   // --pastetest <目录>：验证“粘贴/拖放到选中文件夹”是否真的落到该文件夹
+        public string AuditTestPath;   // --audittest <目录>：逻辑一致性自检（自身复制/同名跳过/递归防护/解压默认目录/拖回原处提示）
         public string XferAuto;      // --auto skip/replace/keepboth：诊断时不弹冲突框
 
         SplitContainer _rootSplit;
@@ -77,6 +84,56 @@ namespace AfmEst
 
             Load += OnLoaded;
             FormClosing += OnClosing;
+            // 从别的程序（资源管理器、下载工具…）切回来时，自动把两个窗格刷成最新内容
+            Activated += delegate { OnFormActivated(); };
+        }
+
+        bool _uiReady;
+
+        void OnFormActivated()
+        {
+            if (!_uiReady || IsDisposed) return;
+            RefreshAllVisible();
+        }
+
+        // 保留选中项与滚动位置刷新两侧窗格，并同步导航树里对应节点的子目录
+        public void RefreshAllVisible()
+        {
+            try
+            {
+                LeftPane.RefreshKeepView();
+                RightPane.RefreshKeepView();
+                RefreshNavNode(LeftPane.CurrentPath);
+                RefreshNavNode(RightPane.CurrentPath);
+                UpdateStatus();
+            }
+            catch (Exception ex) { Log.Warn("激活后刷新失败: " + ex.Message); }
+        }
+
+        void RefreshNavNode(string path)
+        {
+            if (_tree == null || string.IsNullOrEmpty(path)) return;
+            if (path == FilePane.ComputerPath || ShellNamespace.IsShellPath(path)) return;
+            TreeNode node = FindNodeByTag(path);
+            if (node == null)
+            {
+                // 深层目录一般没有自己的节点：退而刷新最近的祖先节点（例如所在盘符）
+                string probe = path;
+                for (int i = 0; i < 12 && node == null; i++)
+                {
+                    probe = FsUtil.Parent(probe);
+                    if (string.IsNullOrEmpty(probe)) break;
+                    node = FindNodeByTag(probe);
+                }
+            }
+            if (node == null || !node.IsExpanded) return;
+            try
+            {
+                FillDriveNode(node);
+                node.Expand();
+                SyncNavSelection();
+            }
+            catch (Exception ex) { Log.Warn("刷新导航节点失败: " + ex.Message); }
         }
 
         static Icon LoadAppIcon()
@@ -251,6 +308,12 @@ namespace AfmEst
             {
                 _lblSel.Text = msg;
             };
+            // 当前目录被外部改动（资源管理器增删改名）时，同步刷新导航树里对应的节点
+            pane.DirectoryChanged += delegate (FilePane p)
+            {
+                RefreshNavNode(p.CurrentPath);
+                if (p == ActivePane) UpdateStatus();
+            };
             pane.ColumnVisibilityChanged += delegate (FilePane p)
             {
                 // 列显隐按窗格分别落盘，立即保存，避免异常退出丢设置
@@ -340,7 +403,7 @@ namespace AfmEst
             view.DropDownItems.Add(fp);
 
             view.DropDownItems.Add(new ToolStripSeparator());
-            view.DropDownItems.Add(MenuItem("刷新", "F5", delegate { ActivePane.Refresh2(); }));
+            view.DropDownItems.Add(MenuItem("刷新", "F5", delegate { RefreshAllVisible(); }));
 
             var theme = new ToolStripMenuItem("主题");
             theme.DropDownItems.Add(MenuItem("浅色（Explorer 风格）", "", delegate { ChangeTheme("light"); }));
@@ -1328,6 +1391,318 @@ namespace AfmEst
             Close();
         }
 
+        // 自检：右键菜单里是否包含“发送到 → 桌面快捷方式”“固定到开始”等项
+        void RunFileMenuTest(string filePath)
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                string dir = File.Exists(filePath) ? Path.GetDirectoryName(filePath) : filePath;
+                if (Directory.Exists(dir)) LeftPane.Navigate(dir);
+                Pump(300);
+                if (File.Exists(filePath)) LeftPane.SelectPath(filePath);
+                else
+                {
+                    foreach (ListViewItem it in LeftPane.List.Items) { it.Selected = true; it.Focused = true; break; }
+                }
+                Pump(150);
+                sb.AppendLine("右键菜单（选中 1 项）：");
+                sb.AppendLine("  " + LeftPane.ContextMenuTextForTest());
+                // 空白处菜单
+                LeftPane.List.SelectedItems.Clear();
+                Pump(100);
+                sb.AppendLine();
+                sb.AppendLine("右键菜单（空白处）：");
+                sb.AppendLine("  " + LeftPane.ContextMenuTextForTest());
+                Log.Info("右键菜单自检完成");
+            }
+            catch (Exception ex) { sb.AppendLine("异常: " + ex); }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "filemenu.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Close();
+        }
+
+        // 自检：外部程序（模拟资源管理器）增删文件/文件夹后，窗格与导航是否自动跟上
+        void RunPasteTest(string root)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("粘贴 / 拖放目标自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            try
+            {
+                string src = Path.Combine(root, "src");
+                string dest = Path.Combine(root, "dest");
+                string sub = Path.Combine(dest, "子文件夹");
+                Directory.CreateDirectory(src);
+                Directory.CreateDirectory(sub);
+                string a = Path.Combine(src, "甲.txt");
+                string b = Path.Combine(src, "乙.txt");
+                File.WriteAllText(a, "A");
+                File.WriteAllText(b, "B");
+                foreach (string leftover in new string[]
+                {
+                    Path.Combine(sub, "甲.txt"), Path.Combine(sub, "乙.txt"),
+                    Path.Combine(dest, "甲.txt"), Path.Combine(dest, "乙.txt")
+                }) { try { if (File.Exists(leftover)) File.Delete(leftover); } catch { } }
+
+                // ① 另一窗格复制 → 本窗格选中子文件夹 → 右键“粘贴”
+                ClipboardFiles.Paths = new List<string> { a };
+                ClipboardFiles.Cut = false;
+                RightPane.Navigate(dest);
+                RightPane.SetActive(true);
+                Pump(400);
+                RightPane.SelectPath(sub);
+                Pump(200);
+                sb.AppendLine("① 粘贴目标解析: " + RightPane.PasteTargetDirectory());
+                RightPane.Paste();
+                Pump(500);
+                sb.AppendLine("① 粘贴到选中文件夹: " + (File.Exists(Path.Combine(sub, "甲.txt")) ? "是" : "否")
+                    + "（落到当前目录: " + (File.Exists(Path.Combine(dest, "甲.txt")) ? "是" : "否") + "）");
+
+                // ② 选中文件夹后复制态仍保留（复制不应清空剪贴板）
+                sb.AppendLine("② 复制后剪贴板仍可用: " + (ClipboardFiles.HasFiles ? "是" : "否"));
+
+                // ③ 拖动文件到另一窗格的文件夹上（模拟落点在该文件夹行上）
+                RightPane.Navigate(dest);
+                Pump(300);
+                RightPane.SelectPath(sub);
+                Pump(200);
+                Point pt;
+                bool got = RightPane.TryGetItemPoint(sub, out pt);
+                sb.AppendLine("③ 定位到“子文件夹”行: " + (got ? "是 (" + pt.X + "," + pt.Y + ")" : "否"));
+                if (got) RightPane.HandleDrop(new string[] { b }, pt, DragDropEffects.Copy);
+                Pump(500);
+                sb.AppendLine("③ 拖放到文件夹内: " + (File.Exists(Path.Combine(sub, "乙.txt")) ? "是" : "否")
+                    + "（落到当前目录: " + (File.Exists(Path.Combine(dest, "乙.txt")) ? "是" : "否") + "）");
+
+                // ④ 没有选中文件夹时，粘贴仍落到当前目录
+                ClipboardFiles.Paths = new List<string> { a };
+                RightPane.Navigate(dest);
+                Pump(300);
+                RightPane.ClearSelection();
+                Pump(150);
+                sb.AppendLine("④ 清空选择后粘贴目标: " + RightPane.PasteTargetDirectory());
+                RightPane.Paste();
+                Pump(400);
+                sb.AppendLine("④ 未选中文件夹时粘到当前目录: " + (File.Exists(Path.Combine(dest, "甲.txt")) ? "是" : "否"));
+                ClipboardFiles.Paths.Clear();
+                ClipboardFiles.Cut = false;
+            }
+            catch (Exception ex) { sb.AppendLine("异常: " + ex); }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "pastetest.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("粘贴拖放自检完成");
+            Close();
+        }
+        // 逻辑一致性自检：把“同一件事不同入口说法不一 / 静默什么都不做 / 会误删源文件”的坑逐个验证
+        void RunAuditTest(string root)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("逻辑一致性自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            bool oldSilent = Msg.Silent;
+            Msg.Silent = true;
+            try
+            {
+                if (Directory.Exists(root)) Directory.Delete(root, true);
+                Directory.CreateDirectory(root);
+                Func<bool, string> YN = v => v ? "是" : "否";
+
+                // ① 把文件“复制到它所在的文件夹”不能把源文件弄丢（旧逻辑会走冲突框替换，先删源）
+                string same = Path.Combine(root, "自身复制.txt");
+                File.WriteAllText(same, "KEEP", new System.Text.UTF8Encoding(false));
+                Msg.SilentLog.Clear();
+                FileTransfer.Run(this, new string[] { same }, root, false, "replace");
+                bool kept = File.Exists(same) && File.ReadAllText(same) == "KEEP";
+                sb.AppendLine("① 复制到自身所在目录后源文件完好: " + YN(kept) + "  提示: " + lastSilent());
+
+                // ② 目标已有同名文件时选“跳过” → 目标与源都不能被改
+                string dst = Path.Combine(root, "目标");
+                Directory.CreateDirectory(dst);
+                string clash = Path.Combine(dst, "自身复制.txt");
+                File.WriteAllText(clash, "OTHER", new System.Text.UTF8Encoding(false));
+                FileTransfer.Run(this, new string[] { same }, dst, false, "skip");
+                bool skipOk = File.ReadAllText(clash) == "OTHER" && File.ReadAllText(same) == "KEEP";
+                sb.AppendLine("② 同名冲突选“跳过”后目标与源都未被改: " + YN(skipOk));
+
+                // ③ 把文件夹复制到它自己的子目录 → 必须拒绝（否则无限递归/撑爆磁盘）
+                string box = Path.Combine(root, "箱子");
+                Directory.CreateDirectory(box);
+                File.WriteAllText(Path.Combine(box, "内部.txt"), "x");
+                Msg.SilentLog.Clear();
+                FileTransfer.Run(this, new string[] { box }, Path.Combine(box), false, "replace");
+                bool refused = !Directory.Exists(Path.Combine(box, "箱子"));
+                sb.AppendLine("③ 复制文件夹到它自己里面被拒绝: " + YN(refused) + "  提示: " + lastSilent());
+
+                // ④ 解压默认目录：只有一层同名顶层文件夹时不再套娃；平铺压缩包才建同名子文件夹
+                string zdir = Path.Combine(root, "压缩");
+                string staging = Path.Combine(zdir, "staging");
+                Directory.CreateDirectory(Path.Combine(staging, "单根"));
+                File.WriteAllText(Path.Combine(staging, "单根", "a.txt"), "a");
+                string zipSingle = Path.Combine(zdir, "单根.zip");
+                // 压缩包内只有一层“单根”文件夹 → 解压时不应再套一层“单根\单根”
+                System.IO.Compression.ZipFile.CreateFromDirectory(staging, zipSingle);
+                string t1 = Dialogs.ExtractTargetDir(zipSingle);
+                bool flatRoot = string.Equals(Path.GetFullPath(t1).TrimEnd('\\'), Path.GetFullPath(zdir).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+                sb.AppendLine("④-1 单根同名单层压缩包 → 解到压缩包所在目录: " + YN(flatRoot) + "  (" + t1 + ")");
+
+                string staging2 = Path.Combine(zdir, "staging2");
+                Directory.CreateDirectory(staging2);
+                File.WriteAllText(Path.Combine(staging2, "b.txt"), "b");
+                File.WriteAllText(Path.Combine(staging2, "c.txt"), "c");
+                string zipLoose = Path.Combine(zdir, "平铺.zip");
+                System.IO.Compression.ZipFile.CreateFromDirectory(staging2, zipLoose);
+                string t2 = Dialogs.ExtractTargetDir(zipLoose);
+                bool subDir = string.Equals(Path.GetFullPath(t2).TrimEnd('\\'), Path.GetFullPath(Path.Combine(zdir, "平铺")).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+                sb.AppendLine("④-2 平铺压缩包 → 解到同名子文件夹: " + YN(subDir) + "  (" + t2 + ")");
+
+                // ⑤ 拖到自己所在的文件夹 → 给出“已经在该文件夹里”的说明，而不是默默不动
+                string srcDir = Path.Combine(root, "拖放源");
+                Directory.CreateDirectory(srcDir);
+                string dragged = Path.Combine(srcDir, "拖我.txt");
+                File.WriteAllText(dragged, "d");
+                LeftPane.Navigate(srcDir);
+                Pump(400);
+                Msg.SilentLog.Clear();
+                Point pt;
+                bool hit = LeftPane.TryGetItemPoint(dragged, out pt);
+                // 主要验证“拖到文件自己那一行”这个最常见落点；取不到坐标时退化为拖到窗格空白处
+                LeftPane.HandleDrop(new string[] { dragged }, hit ? pt : new Point(6, 6), DragDropEffects.Copy);
+                Pump(300);
+                sb.AppendLine("⑤-0 落点命中文件行: " + YN(hit) + "  解析目标=" + LeftPane.ResolveDropDirectory(hit ? pt : new Point(6, 6)) + "  日志条数=" + Msg.SilentLog.Count);
+                bool notice = Msg.SilentLog.Exists(s => s.Contains("已经在该文件夹里"));
+                bool noDup = !File.Exists(Path.Combine(srcDir, "拖我 - 副本.txt"));
+                sb.AppendLine("⑤ 拖回原文件夹有说明且没生成副本: " + YN(notice && noDup) + "  提示: " + lastSilent());
+
+                // ⑥ AI 上下文超过上限不再静默截断，要说明“为什么只进了一部分”
+                string many = Path.Combine(root, "多文件");
+                Directory.CreateDirectory(many);
+                var lots = new List<string>();
+                for (int k = 1; k <= 15; k++)
+                {
+                    string f = Path.Combine(many, "f" + k + ".txt");
+                    File.WriteAllText(f, "x");
+                    lots.Add(f);
+                }
+                _ai.AttachFiles(lots);
+                Pump(120);
+                string aiStatus = _ai.StatusText ?? "";
+                bool capOk = _ai.AttachedCount == AiPanel.MaxFiles && aiStatus.Contains("超出上限");
+                sb.AppendLine("⑥ 上下文超出上限有说明（限 " + AiPanel.MaxFiles + " 个，实际 " + _ai.AttachedCount + "）: " + YN(capOk)
+                    + "  状态行: " + aiStatus);
+
+
+                sb.AppendLine();
+                sb.AppendLine("自检提示原文（静默模式记录）：");
+                foreach (string s in Msg.SilentLog.ToArray()) sb.AppendLine("  " + s);
+            }
+            catch (Exception ex) { sb.AppendLine("异常: " + ex); }
+            finally { Msg.Silent = oldSilent; }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "audittest.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("逻辑一致性自检完成");
+            Close();
+        }
+
+        static string lastSilent()
+        {
+            var list = Msg.SilentLog;
+            return list.Count == 0 ? "（无）" : list[list.Count - 1].Replace("\r\n", " / ").Replace("\n", " / ");
+        }
+        void RunAiUiTest(string question)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("AI 对话界面自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("模型: " + AppConfig.Ai.Model + "  地址: " + AppConfig.Ai.BaseUrl + "  maxTokens=" + AppConfig.Ai.MaxTokens);
+            sb.AppendLine("问题: " + question);
+            ShowTab("ai");
+            Pump(800);
+            _ai.SelfTestAsk(question);
+            var sw = Stopwatch.StartNew();
+            while (_ai.SelfTestBusy && sw.ElapsedMilliseconds < 600000) Pump(400);
+            string transcript = _ai.SelfTestTranscript();
+            string status = _ai.SelfTestStatus();
+            sb.AppendLine("耗时: " + sw.ElapsedMilliseconds + " ms");
+            sb.AppendLine("状态栏: " + status);
+            sb.AppendLine("已显示思考过程: " + (transcript.Contains("思考过程") ? "是" : "否"));
+            sb.AppendLine("答复: " + (status.StartsWith("完成") ? "有正文" : "无正文"));
+            sb.AppendLine("—— 对话区内容 ——");
+            sb.AppendLine(transcript);
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "ai-ui.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("AI 界面自检完成");
+            Close();
+        }
+        void RunLiveSyncTest(string dir)
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
+                LeftPane.Navigate(dir);
+                LeftPane.SetActive(true);
+                Pump(400);
+                sb.AppendLine("测试目录: " + dir);
+                sb.AppendLine("窗格当前路径: " + LeftPane.CurrentPath + "，列表条目=" + LeftPane.List.Items.Count + "，目录真实文件=" + Directory.GetFiles(dir).Length);
+
+                string f1 = Path.Combine(dir, "外部新建.txt");
+                File.WriteAllText(f1, "来自外部程序");
+                Pump(1200);
+                sb.AppendLine("  外部新建文件：列表条目=" + LeftPane.List.Items.Count + "，含该项=" + LeftPane.ContainsItem(f1));
+                LeftPane.Refresh2();
+                Pump(150);
+                sb.AppendLine("  手动刷新(兜底)可用: " + (LeftPane.ContainsItem(f1) ? "是" : "否"));
+                sb.AppendLine("外部新建文件 → 窗格自动出现: " + (LeftPane.ContainsItem(f1) ? "是" : "否"));
+
+                string sub = Path.Combine(dir, "外部新建文件夹");
+                Directory.CreateDirectory(sub);
+                Pump(1200);
+                sb.AppendLine("外部新建文件夹 → 窗格自动出现: " + (LeftPane.ContainsItem(sub) ? "是" : "否"));
+                TreeNode nav = FindNodeByTag(dir);
+                bool navHas = false;
+                if (nav != null)
+                {
+                    nav.Expand();
+                    Pump(300);
+                    foreach (TreeNode c in nav.Nodes)
+                        if (string.Equals(Convert.ToString(c.Tag), sub, StringComparison.OrdinalIgnoreCase)) { navHas = true; break; }
+                }
+                sb.AppendLine("外部新建文件夹 → 导航树深层节点(无独立节点,仅供参考): " + (navHas ? "是" : "否"));
+
+                // 导航栏刷新：在盘符根目录外部新建文件夹，看导航树对应节点是否自动出现
+                string navRoot = Path.GetPathRoot(dir);
+                string probe = Path.Combine(navRoot, "_afm_nav_probe");
+                try { if (Directory.Exists(probe)) Directory.Delete(probe, true); } catch { }
+                LeftPane.Navigate(navRoot);
+                Pump(500);
+                TreeNode driveNode = FindNodeByTag(navRoot);
+                if (driveNode != null) driveNode.Expand();
+                Pump(300);
+                Directory.CreateDirectory(probe);
+                Pump(1500);
+                bool navDriveHas = false;
+                if (driveNode != null)
+                    foreach (TreeNode c in driveNode.Nodes)
+                        if (string.Equals(Convert.ToString(c.Tag), probe, StringComparison.OrdinalIgnoreCase)) { navDriveHas = true; break; }
+                sb.AppendLine("外部新建文件夹 → 导航树(" + navRoot + ")自动出现: " + (navDriveHas ? "是" : "否"));
+                try { Directory.Delete(probe, true); } catch { }
+                LeftPane.Navigate(dir);
+                Pump(400);
+
+                File.Delete(f1);
+                Directory.Delete(sub);
+                Pump(1200);
+                sb.AppendLine("外部删除后 → 窗格自动消失: " + (!LeftPane.ContainsItem(f1) ? "是" : "否"));
+
+                // 模拟“切回本程序”（Activated 走 RefreshAllVisible）
+                string f2 = Path.Combine(dir, "激活刷新.txt");
+                File.WriteAllText(f2, "x");
+                System.Threading.Thread.Sleep(200);
+                RefreshAllVisible();
+                Pump(200);
+                sb.AppendLine("激活刷新(RefreshAllVisible) → 新文件出现: " + (LeftPane.ContainsItem(f2) ? "是" : "否"));
+                File.Delete(f2);
+                Log.Info("自动刷新自检完成");
+            }
+            catch (Exception ex) { sb.AppendLine("异常: " + ex); }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "livesync.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Close();
+        }
+
         void Pump(int ms)
         {
             var sw = Stopwatch.StartNew();
@@ -1478,6 +1853,8 @@ namespace AfmEst
                 if (File.Exists(left)) left = Path.GetDirectoryName(left);
                 LeftPane.Navigate(left);
                 RightPane.Navigate(AppConfig.RememberPath && Directory.Exists(AppConfig.RightPath) ? AppConfig.RightPath : Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
+                if (!string.IsNullOrEmpty(LeftStartPath) && Directory.Exists(LeftStartPath)) LeftPane.Navigate(LeftStartPath);
+                if (!string.IsNullOrEmpty(RightStartPath) && Directory.Exists(RightStartPath)) RightPane.Navigate(RightStartPath);
                 LeftPane.SetActive(true);
                 RightPane.SetActive(false);
                 // 左右窗格各自的列宽 / 列显隐 / 排序（互不影响）
@@ -1549,6 +1926,11 @@ namespace AfmEst
                     FileTransfer.Run(this, new[] { XferSource }, XferDest, XferMove, XferAuto);
                 if (DevTest) { RunDevTest(); return; }
                 if (!string.IsNullOrEmpty(NavSyncPath)) { RunNavSyncTest(NavSyncPath); return; }
+                if (!string.IsNullOrEmpty(FileMenuPath)) { RunFileMenuTest(FileMenuPath); return; }
+                if (!string.IsNullOrEmpty(LiveSyncPath)) { RunLiveSyncTest(LiveSyncPath); return; }
+                if (!string.IsNullOrEmpty(AiUiQuestion)) { RunAiUiTest(AiUiQuestion); return; }
+                if (!string.IsNullOrEmpty(PasteTestPath)) { RunPasteTest(PasteTestPath); return; }
+                if (!string.IsNullOrEmpty(AuditTestPath)) { RunAuditTest(AuditTestPath); return; }
                 if (!string.IsNullOrEmpty(DialogToShow))
                 {
                     string d = DialogToShow.Trim().ToLowerInvariant();
@@ -1561,6 +1943,7 @@ namespace AfmEst
                         using (var dlg = new FileLockDialog(targets)) dlg.ShowDialog(this);
                     }
                 }
+                _uiReady = true;
             }));
 
             Log.Info("主窗口已启动，数据目录：" + AppPaths.DataDir);
@@ -1887,7 +2270,7 @@ namespace AfmEst
                 if (keyData == (Keys.Control | Keys.X)) { ActivePane.CopySelected(true); return true; }
                 if (keyData == (Keys.Control | Keys.V)) { ActivePane.Paste(); return true; }
                 if (keyData == (Keys.Control | Keys.I)) { InvertSelection(ActivePane); return true; }
-                if (keyData == (Keys.Control | Keys.L)) { ActivePane.Focus(); return true; }
+                if (keyData == (Keys.Control | Keys.L)) { ActivePane.FocusAddress(); return true; }
                 if (keyData == Keys.F4) { ActivePane.FocusAddress(); return true; }
                 if (keyData == (Keys.Control | Keys.Shift | Keys.N)) { ActivePane.CreateFolder(); return true; }
                 if (keyData == (Keys.Control | Keys.Shift | Keys.D1)) { SetView("large"); return true; }

@@ -452,6 +452,25 @@ namespace AfmEst
             if (sources == null || sources.Length == 0) return;
             if (!Directory.Exists(destDir)) { Msg.Warn("目标目录不存在：" + destDir); return; }
 
+            // 源本来就在目标文件夹里 → 直接说清楚，而不是弹个进度窗又什么都没做
+            string destFull = Path.GetFullPath(destDir).TrimEnd('\\');
+            var usable = sources.Where(delegate (string s)
+            {
+                try { return !string.Equals(Path.GetDirectoryName(Path.GetFullPath(s).TrimEnd('\\')), destFull, StringComparison.OrdinalIgnoreCase); }
+                catch { return true; }
+            }).ToArray();
+            if (usable.Length == 0)
+            {
+                Msg.Info("这些项目已经在该文件夹里了，无需" + (move ? "移动" : "复制") + "。");
+                return;
+            }
+            if (usable.Length != sources.Length)
+            {
+                int skipped = sources.Length - usable.Length;
+                Log.Info("已在目标文件夹内，跳过 " + skipped + " 项");
+                sources = usable;
+            }
+
             // 避免把文件夹复制到它自己里面
             foreach (string s in sources)
             {
@@ -610,6 +629,20 @@ namespace AfmEst
         {
             var p = st.Progress;
             string target = dst;
+            // 源与目标是同一个文件时绝不能走“替换目标”（会先删掉源文件，等于把文件弄丢）
+            try
+            {
+                if (string.Equals(Path.GetFullPath(src).TrimEnd('\\'), Path.GetFullPath(dst).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                {
+                    long sz0 = 0; try { sz0 = new FileInfo(src).Length; } catch { }
+                    p.SetFile(src, sz0);
+                    p.AddFileBytes(sz0);
+                    p.AddFileDone();
+                    Log.Info("跳过：源与目标是同一个文件 " + src);
+                    return;
+                }
+            }
+            catch { }
             bool exists = File.Exists(dst);
             if (exists)
             {

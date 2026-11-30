@@ -277,7 +277,7 @@ namespace AfmEst
                 }
                 catch (Exception ex)
                 {
-                    rtb.Text = "无法读取文件：\r\n" + ex.Message;
+                    rtb.Text = Msg.Friendly(ex, "读取文件");
                 }
             };
 
@@ -331,17 +331,48 @@ namespace AfmEst
             }
             catch (Exception ex)
             {
-                ShowHint("无法加载图片：" + ex.Message);
+                ShowHint(Msg.Friendly(ex, "加载图片"));
                 return;
             }
-            var pb = new PictureBox();
-            pb.Dock = DockStyle.Fill;
-            pb.BackColor = Theme.P.Dark ? Color.FromArgb(30, 30, 30) : Color.FromArgb(250, 250, 250);
-            pb.SizeMode = PictureBoxSizeMode.Zoom;
-            pb.Image = _image;
-            pb.DoubleClick += delegate { Shell.Open(path); };
-            _host.Controls.Add(pb);
-            ApplyImageMode();
+            // 自己画，而不是让 PictureBox 直接持有 Image：绘图异常能兜住，不会弹“GDI+ 中发生一般性错误”
+            var canvas = new Panel();
+            canvas.Dock = DockStyle.Fill;
+            canvas.AutoScroll = true;
+            canvas.BackColor = Theme.P.Dark ? Color.FromArgb(30, 30, 30) : Color.FromArgb(250, 250, 250);
+            canvas.Paint += delegate (object s, PaintEventArgs e)
+            {
+                try
+                {
+                    Image img = _image;
+                    if (img == null) return;
+                    Rectangle r;
+                    if (_zoomFit)
+                    {
+                        r = FitRect(img.Width, img.Height, canvas.ClientSize);
+                    }
+                    else
+                    {
+                        r = new Rectangle(0, 0, img.Width, img.Height);
+                    }
+                    if (r.Width <= 0 || r.Height <= 0) return;
+                    e.Graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                    e.Graphics.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                    e.Graphics.DrawImage(img, r);
+                }
+                catch (Exception ex)
+                {
+                    Log.Warn("绘制预览图失败: " + ex.Message);
+                    try
+                    {
+                        using (var f = new Font("Microsoft YaHei UI", 9f))
+                            e.Graphics.DrawString("这张图无法绘制（可能已损坏，或系统缺少对应解码组件）。\n可双击用默认程序打开试试。",
+                                f, Brushes.Gray, new PointF(16, 16));
+                    }
+                    catch { }
+                }
+            };
+            canvas.DoubleClick += delegate { Shell.Open(path); };
+            _host.Controls.Add(canvas);
             var info = new Label
             {
                 Dock = DockStyle.Bottom,
@@ -351,19 +382,29 @@ namespace AfmEst
             };
             _host.Controls.Add(info);
             info.BringToFront();
-            _host.Tag = pb;
+            _host.Tag = canvas;
+            ApplyImageMode();
+        }
+
+        static Rectangle FitRect(int iw, int ih, Size box)
+        {
+            if (iw <= 0 || ih <= 0 || box.Width <= 0 || box.Height <= 0) return Rectangle.Empty;
+            double scale = Math.Min((double)box.Width / iw, (double)box.Height / ih);
+            int w = Math.Max(1, (int)Math.Round(iw * scale));
+            int h = Math.Max(1, (int)Math.Round(ih * scale));
+            return new Rectangle((box.Width - w) / 2, (box.Height - h) / 2, w, h);
         }
 
         void ApplyImageMode()
         {
-            var pb = _host.Tag as PictureBox;
-            if (pb == null || _image == null) return;
-            if (_zoomFit) pb.SizeMode = PictureBoxSizeMode.Zoom;
-            else
+            var canvas = _host.Tag as Panel;
+            if (canvas == null || _image == null) return;
+            try
             {
-                pb.SizeMode = PictureBoxSizeMode.AutoSize;
-                pb.Location = new Point(0, 0);
+                canvas.AutoScrollMinSize = _zoomFit ? Size.Empty : new Size(_image.Width, _image.Height);
+                canvas.Invalidate();
             }
+            catch (Exception ex) { Log.Warn("切换图片缩放失败: " + ex.Message); }
         }
 
         void ShowMedia(string path, string ext)
@@ -430,11 +471,11 @@ namespace AfmEst
             {
                 string temp = Path.Combine(Path.GetTempPath(), "AFM-EST-preview");
                 string err;
-                if (!SevenZip.ExtractOne(archive, entryName, temp, out err)) { Msg.Error("解压条目失败：" + err); return; }
+                if (!SevenZip.ExtractOne(archive, entryName, temp, out err)) { Msg.Error("解压这个条目失败。\n" + (string.IsNullOrEmpty(err) ? "可能是压缩包已损坏，或当前 7-Zip 版本不支持该算法。" : err)); return; }
                 string target = Path.Combine(temp, entryName.Replace('/', '\\'));
                 if (File.Exists(target)) Shell.Open(target);
             }
-            catch (Exception ex) { Msg.Error("解压条目失败：" + ex.Message); }
+            catch (Exception ex) { Msg.Error(Msg.Friendly(ex, "解压条目")); }
         }
 
         // ---------------- Word / Excel / PPT ----------------
@@ -804,7 +845,7 @@ namespace AfmEst
                     Shell.Open(target);
                 }
             }
-            catch (Exception ex) { Msg.Error("解压条目失败：" + ex.Message); }
+            catch (Exception ex) { Msg.Error(Msg.Friendly(ex, "解压条目")); }
         }
 
         void ShowHex(string path)

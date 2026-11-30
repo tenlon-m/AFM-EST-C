@@ -98,7 +98,7 @@ namespace AfmEst
             }
             catch (Exception ex)
             {
-                throw new Exception("获取模型列表失败：" + ex.Message + "\n请求地址：" + url);
+                throw new Exception(Msg.Friendly(ex, "获取模型列表") + "\n\n请求地址：" + url);
             }
             return list;
         }
@@ -110,6 +110,13 @@ namespace AfmEst
         }
 
         public static string Chat(AiConfig cfg, List<ChatMessage> messages, Action<string> onDelta, CancellationToken token)
+        {
+            return Chat(cfg, messages, onDelta, null, null, token);
+        }
+
+        // onThinking：思考型模型（qwen3 等）的推理过程；onFinish：收到 finish_reason 时回调
+        public static string Chat(AiConfig cfg, List<ChatMessage> messages, Action<string> onDelta,
+                                  Action<string> onThinking, Action<string> onFinish, CancellationToken token)
         {
             string url = ChatUrl(cfg.BaseUrl);
             var body = new Dictionary<string, object>();
@@ -127,6 +134,7 @@ namespace AfmEst
             req.Method = "POST";
             req.ContentLength = data.Length;
             var full = new StringBuilder();
+            string finish = null;
 
             using (var reg = token.Register(delegate { try { req.Abort(); } catch { } }))
             {
@@ -145,13 +153,16 @@ namespace AfmEst
                                 if (line.Length == 0) continue;
                                 if (!line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
                                 {
-                                    // some servers return plain JSON lines
+                                    // 有的服务（含 Ollama 原生 /api/chat）按行返回纯 JSON
                                     if (line.TrimStart().StartsWith("{")) line = "data: " + line;
                                     else continue;
                                 }
                                 string payload = line.Substring(5).Trim();
                                 if (payload == "[DONE]") break;
-                                string delta = ExtractDelta(payload);
+                                string delta, thinking, fr;
+                                ExtractParts(payload, out delta, out thinking, out fr);
+                                if (!string.IsNullOrEmpty(fr)) finish = fr;
+                                if (!string.IsNullOrEmpty(thinking) && onThinking != null) onThinking(thinking);
                                 if (!string.IsNullOrEmpty(delta))
                                 {
                                     full.Append(delta);
@@ -162,10 +173,12 @@ namespace AfmEst
                         else
                         {
                             string content = reader.ReadToEnd();
-                            string text = ExtractMessage(content);
-                            if (string.IsNullOrEmpty(text)) text = content;
+                            string text, thinking;
+                            ExtractFull(content, out text, out thinking, out finish);
+                            if (string.IsNullOrEmpty(text)) text = "";
+                            if (!string.IsNullOrEmpty(thinking) && onThinking != null) onThinking(thinking);
                             full.Append(text);
-                            if (onDelta != null) onDelta(text);
+                            if (text.Length > 0 && onDelta != null) onDelta(text);
                         }
                     }
                 }
@@ -180,11 +193,12 @@ namespace AfmEst
                     }
                     catch { }
                     if (token.IsCancellationRequested) throw new OperationCanceledException();
-                    string msg = "请求失败：" + wex.Message;
-                    if (!string.IsNullOrEmpty(detail)) msg += "\n" + Trim(detail, 500);
+                    string msg = Msg.Friendly(wex, "AI 请求");
+                    if (!string.IsNullOrEmpty(detail)) msg += "\n\n服务返回：" + Trim(detail, 500);
                     throw new Exception(msg);
                 }
             }
+            if (onFinish != null) onFinish(finish ?? "");
             return full.ToString();
         }
 
@@ -194,44 +208,96 @@ namespace AfmEst
             return s.Length <= n ? s : s.Substring(0, n) + "...";
         }
 
-        static string ExtractDelta(string payload)
+        // 从一行 SSE/JSON 里取出 正文 / 思考 / finish_reason
+        static void ExtractParts(string payload, out string content, out string reasoning, out string finish)
         {
+            content = "";
+            reasoning = "";
+            finish = null;
             try
             {
                 var o = Json.Obj(Json.Parse(payload));
                 var choices = Json.Arr(Get(o, "choices"));
-                if (choices.Count == 0) return "";
-                var c0 = Json.Obj(choices[0]);
-                var delta = Json.Obj(Get(c0, "delta"));
-                string text = Json.Get(delta, "content", null);
-                if (text == null)
+                if (choices.Count == 0)
                 {
-                    var msg = Json.Obj(Get(c0, "message"));
-                    text = Json.Get(msg, "content", "");
+                    // Ollama 原生 /api/chat：{"message":{"role":"assistant","content":"","thinking":"..."},"done":false}
+                    var m0 = Json.Obj(Get(o, "message"));
+                    if (m0 != null)
+                    {
+                        content = Json.Get(m0, "content", "") ?? "";
+                        reasoning = Json.Get(m0, "thinking", "") ?? "";
+                    }
+                    if (Json.Bool(Get(o, "done"), false)) finish = "stop";
+                    var e0 = Json.Obj(Get(o, "error"));
+                    if (e0 != null) finish = "error:" + (Json.Get(e0, "message", "") ?? "");
+                    return;
                 }
-                return text ?? "";
+                var c0 = Json.Obj(choices[0]);
+                finish = Json.Get(c0, "finish_reason", null);
+                var d = Json.Obj(Get(c0, "delta"));
+                content = Json.Get(d, "content", null) ?? "";
+                reasoning = Json.Get(d, "reasoning", null) ?? Json.Get(d, "reasoning_content", null) ?? "";
+                if (content.Length == 0 && reasoning.Length == 0)
+                {
+                    var m = Json.Obj(Get(c0, "message"));
+                    if (m != null)
+                    {
+                        content = Json.Get(m, "content", null) ?? "";
+                        reasoning = Json.Get(m, "reasoning", null) ?? "";
+                    }
+                }
             }
-            catch { return ""; }
+            catch { }
         }
 
-        static string ExtractMessage(string body)
+        // 非流式整包：正文 / 思考 / finish_reason
+        static void ExtractFull(string body, out string text, out string reasoning, out string finish)
         {
+            text = null;
+            reasoning = "";
+            finish = null;
             try
             {
                 var o = Json.Obj(Json.Parse(body));
                 var choices = Json.Arr(Get(o, "choices"));
-                if (choices.Count == 0) return null;
-                var c0 = Json.Obj(choices[0]);
-                var msg = Json.Obj(Get(c0, "message"));
-                string text = Json.Get(msg, "content", null);
-                if (text == null)
+                if (choices.Count > 0)
+                {
+                    var c0 = Json.Obj(choices[0]);
+                    finish = Json.Get(c0, "finish_reason", null);
+                    var msg = Json.Obj(Get(c0, "message"));
+                    text = Json.Get(msg, "content", null);
+                    reasoning = Json.Get(msg, "reasoning", null) ?? Json.Get(msg, "reasoning_content", null) ?? "";
+                }
+                else
+                {
+                    var m0 = Json.Obj(Get(o, "message"));
+                    if (m0 != null)
+                    {
+                        text = Json.Get(m0, "content", null);
+                        reasoning = Json.Get(m0, "thinking", null) ?? "";
+                    }
+                }
+                if (string.IsNullOrEmpty(text))
                 {
                     var err = Json.Obj(Get(o, "error"));
-                    text = Json.Get(err, "message", null);
+                    if (err != null) text = Json.Get(err, "message", null);
                 }
-                return text;
             }
-            catch { return null; }
+            catch { }
+        }
+
+        static string ExtractDelta(string payload)
+        {
+            string c, r, f;
+            ExtractParts(payload, out c, out r, out f);
+            return c;
+        }
+
+        static string ExtractMessage(string body)
+        {
+            string t, r, f;
+            ExtractFull(body, out t, out r, out f);
+            return t;
         }
 
         // ---------------- Ollama native endpoints -----------------------
@@ -260,8 +326,7 @@ namespace AfmEst
             }
             catch (Exception ex)
             {
-                throw new Exception("无法连接 Ollama 服务（" + url + "）：" + ex.Message +
-                    "\n\n请确认已安装并运行：ollama serve");
+                throw new Exception("无法连接 Ollama 服务（" + url + "）。\n\n请确认已安装并运行：ollama serve\n\n" + Msg.Friendly(ex, "连接"));
             }
             return list;
         }
@@ -390,11 +455,15 @@ namespace AfmEst
         List<ChatMessage> _history = new List<ChatMessage>();
         CancellationTokenSource _cts;
         readonly StringBuilder _buffer = new StringBuilder();
+        readonly StringBuilder _thinkBuffer = new StringBuilder();
+        readonly StringBuilder _thinkText = new StringBuilder();
         readonly object _bufLock = new object();
         System.Windows.Forms.Timer _flushTimer;
-        int _assistantStart;
+        int _assistantStart = -1;
         readonly StringBuilder _assistantText = new StringBuilder();
         bool _busy;
+        bool _thinkHeader;
+        string _lastFinish;
 
         public event Action<string> StatusChanged;
 
@@ -587,27 +656,46 @@ namespace AfmEst
                     var models = AiClient.ListModels(cfg);
                     msg = "连接正常，模型 " + models.Count + " 个" + (models.Count > 0 ? "：" + string.Join(", ", models.Take(6).Select(x => x.Id).ToArray()) : "");
                 }
-                catch (Exception ex) { msg = "连接失败：" + ex.Message; }
+                catch (Exception ex) { msg = Msg.Friendly(ex, "测试连接"); }
                 try { BeginInvoke(new Action(delegate { _status.Text = msg; Msg.Info(msg); })); } catch { }
             });
         }
 
+        public const int MaxFiles = 12;      // 上下文最多挂多少个文件（考虑本地小模型吃不下太多）
+
         public void AttachFiles(List<string> paths)
         {
             if (paths == null) return;
+            int added = 0, dup = 0, dirs = 0, missing = 0, overflow = 0;
             foreach (string p in paths)
             {
-                if (!File.Exists(p)) continue;
-                if (_files.Any(x => string.Equals(x, p, StringComparison.OrdinalIgnoreCase))) continue;
+                if (!File.Exists(p))
+                {
+                    if (Directory.Exists(p)) dirs++; else missing++;
+                    continue;
+                }
+                if (_files.Any(x => string.Equals(x, p, StringComparison.OrdinalIgnoreCase))) { dup++; continue; }
+                if (_files.Count >= MaxFiles) { overflow++; continue; }
                 _files.Add(p);
-                if (_files.Count >= 12) break;
+                added++;
             }
             UpdateFileLabel();
+
+            // 不再静默丢：把“为什么只加进了一部分”写清楚
+            var why = new List<string>();
+            if (dirs > 0) why.Add(dirs + " 个是文件夹（请先打开，选中里面的文件）");
+            if (missing > 0) why.Add(missing + " 个已不存在");
+            if (dup > 0) why.Add(dup + " 个已在上下文里");
+            if (overflow > 0) why.Add(overflow + " 个超出上限（上下文最多 " + MaxFiles + " 个文件，可点“清除”后重新添加）");
+
+            if (added > 0) _status.Text = "已加入 " + added + " 个文件到上下文" + (why.Count > 0 ? "；未加入：" + string.Join("，", why.ToArray()) : "");
+            else if (why.Count > 0) _status.Text = "没有加入文件：" + string.Join("，", why.ToArray());
         }
 
         // 自检用：当前已挂载到对话的文件数 / 文件标签文字
         public int AttachedCount { get { return _files.Count; } }
         public string AttachedLabel { get { return _lblFiles.Text; } }
+        public string StatusText { get { return _status.Text; } }   // 自检用：面板状态行文字
 
         void UpdateFileLabel()
         {
@@ -710,8 +798,12 @@ namespace AfmEst
             Append(_files.Count > 0 ? "[附带 " + _files.Count + " 个文件] " + question : question, Theme.P.Text, new Font("Microsoft YaHei UI", 9.5f), true);
             Append("AI  ·  " + AppConfig.Ai.Model + "\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 9f, FontStyle.Bold), true);
 
-            _assistantStart = _chat.TextLength;
+            _assistantStart = -1;
             _assistantText.Clear();
+            _thinkText.Clear();
+            _lastFinish = null;
+            _thinkHeader = false;
+            lock (_bufLock) { _buffer.Clear(); _thinkBuffer.Clear(); }
             _input.Clear();
             _busy = true;
             _btnSend.Enabled = false;
@@ -735,6 +827,12 @@ namespace AfmEst
                     answer = AiClient.Chat(cfg, msgs, delegate (string delta)
                     {
                         lock (_bufLock) _buffer.Append(delta);
+                    }, delegate (string think)
+                    {
+                        lock (_bufLock) _thinkBuffer.Append(think);
+                    }, delegate (string fr)
+                    {
+                        _lastFinish = fr;
                     }, token);
                 }
                 catch (OperationCanceledException) { error = "已停止"; }
@@ -749,6 +847,15 @@ namespace AfmEst
             thread.Start();
         }
 
+        // —— 自检用：直接问一句，供 --ai-ui 验证“输入问题后能否看到回答” ——
+        public bool SelfTestBusy { get { return _busy; } }
+        public void SelfTestAsk(string question)
+        {
+            _input.Text = question ?? "";
+            Send();
+        }
+        public string SelfTestTranscript() { return _chat.Text; }
+        public string SelfTestStatus() { return _status.Text; }
         void OnDone(string answer, string error)
         {
             FlushBuffer();
@@ -759,7 +866,7 @@ namespace AfmEst
             if (!string.IsNullOrEmpty(error) && error != "已停止")
             {
                 Append("\r\n[错误] " + error + "\r\n", Color.FromArgb(200, 60, 60), new Font("Microsoft YaHei UI", 9f), true);
-                _status.Text = "请求失败";
+                _status.Text = "请求失败 · 详见上方说明";
                 return;
             }
             string text = _assistantText.ToString();
@@ -769,17 +876,50 @@ namespace AfmEst
                 ReformatAssistant(text);
             }
             if (error == "已停止") Append("\r\n[已停止生成]\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 9f), true);
+
+            // 正文为空是最常见的“AI 没反应”：把原因和下一步说清楚，而不是只显示“完成 0 字符”
+            if (text.Length == 0)
+            {
+                string hint;
+                if (_lastFinish == "length")
+                    hint = "模型把输出额度全部用在了思考过程上，正式回答被截断为空。\n" +
+                           "处理办法：打开「AI 配置」把“最大输出 tokens”调大（例如 4096），或改用不做长思考的模型（如 qwen2.5-coder）。";
+                else if (_thinkText.Length > 0)
+                    hint = "模型只返回了思考过程，没有给出正式回答。可把“最大输出 tokens”调大后重试，或换一个不做思考的模型。";
+                else
+                    hint = "模型没有返回任何内容。请检查「AI 配置」里的服务地址与模型名是否一致（可点“模型管理 → 测试连接”），必要时换一个模型。";
+                Append("\r\n[提示] " + hint + "\r\n", Color.FromArgb(190, 110, 20), new Font("Microsoft YaHei UI", 9f), true);
+                _status.Text = "未收到回答 · 见上方提示";
+                return;
+            }
             _status.Text = "完成 · " + text.Length + " 字符";
         }
 
         void FlushBuffer()
         {
+            string think = null;
             string chunk;
             lock (_bufLock)
             {
-                if (_buffer.Length == 0) return;
-                chunk = _buffer.ToString();
-                _buffer.Clear();
+                if (_thinkBuffer.Length > 0) { think = _thinkBuffer.ToString(); _thinkBuffer.Clear(); }
+                if (_buffer.Length == 0) chunk = null; else { chunk = _buffer.ToString(); _buffer.Clear(); }
+            }
+            // 思考型模型（qwen3 等）的推理过程：先以暗色斜体显示，避免“界面半天没反应”
+            if (!string.IsNullOrEmpty(think))
+            {
+                if (!_thinkHeader)
+                {
+                    _thinkHeader = true;
+                    Append("（思考过程，仅供参考）\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 8.5f, FontStyle.Italic), true);
+                }
+                _thinkText.Append(think);
+                Append(think, Theme.P.SubtleText, new Font("Microsoft YaHei UI", 8.5f, FontStyle.Italic), false);
+            }
+            if (string.IsNullOrEmpty(chunk)) return;
+            if (_assistantText.Length == 0)
+            {
+                _assistantStart = _chat.TextLength;   // 正式回答从这里开始，格式化时只重排这一段
+                if (_thinkHeader) Append("\r\n", Theme.P.Text, new Font("Microsoft YaHei UI", 9.5f), false);
             }
             _assistantText.Append(chunk);
             Append(chunk, Theme.P.Text, new Font("Microsoft YaHei UI", 9.5f), false);
@@ -787,6 +927,7 @@ namespace AfmEst
 
         void ReformatAssistant(string text)
         {
+            if (_assistantStart < 0) return;
             try
             {
                 _chat.Select(_assistantStart, _chat.TextLength - _assistantStart);

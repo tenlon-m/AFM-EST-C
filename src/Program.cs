@@ -44,7 +44,9 @@ namespace AfmEst
                 Application.ThreadException += delegate (object s, System.Threading.ThreadExceptionEventArgs e)
                 {
                     Log.Error("UI 异常: " + e.Exception);
-                    MessageBox.Show("发生错误：" + e.Exception.Message + "\n\n详细信息已写入日志：\n" + AppPaths.LogFile, "AFM-EST", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    string tip = Msg.Friendly(e.Exception, "界面操作");
+                    MessageBox.Show(tip + "\n\n这通常不影响已完成的文件操作；若反复出现，请把日志发给我：\n" + AppPaths.LogFile,
+                                    "AFM-EST 提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 };
                 AppDomain.CurrentDomain.UnhandledException += delegate (object s, UnhandledExceptionEventArgs e)
                 {
@@ -64,6 +66,13 @@ namespace AfmEst
                     if (string.Equals(args[i], "--preview", StringComparison.OrdinalIgnoreCase)) form.PreviewPath = args[i + 1];
                     if (string.Equals(args[i], "--select", StringComparison.OrdinalIgnoreCase)) form.SelectAfterShow = args[i + 1];
                     if (string.Equals(args[i], "--navsync", StringComparison.OrdinalIgnoreCase)) form.NavSyncPath = args[i + 1];
+                    if (string.Equals(args[i], "--filemenu", StringComparison.OrdinalIgnoreCase)) form.FileMenuPath = args[i + 1];
+                    if (string.Equals(args[i], "--livesync", StringComparison.OrdinalIgnoreCase)) form.LiveSyncPath = args[i + 1];
+                    if (string.Equals(args[i], "--ai-ui", StringComparison.OrdinalIgnoreCase)) form.AiUiQuestion = args[i + 1];
+                    if (string.Equals(args[i], "--pastetest", StringComparison.OrdinalIgnoreCase)) form.PasteTestPath = args[i + 1];
+                    if (string.Equals(args[i], "--audittest", StringComparison.OrdinalIgnoreCase)) form.AuditTestPath = args[i + 1];
+                    if (string.Equals(args[i], "--left", StringComparison.OrdinalIgnoreCase)) form.LeftStartPath = args[i + 1];
+                    if (string.Equals(args[i], "--right", StringComparison.OrdinalIgnoreCase)) form.RightStartPath = args[i + 1];
                     if (string.Equals(args[i], "--navmenu", StringComparison.OrdinalIgnoreCase)) form.NavMenuFor = args[i + 1];
                     if (string.Equals(args[i], "--ask", StringComparison.OrdinalIgnoreCase)) form.AskText = args[i + 1];
                     if (string.Equals(args[i], "--dialog", StringComparison.OrdinalIgnoreCase)) form.DialogToShow = args[i + 1];
@@ -116,12 +125,22 @@ namespace AfmEst
                 msgs.Add(new ChatMessage("user", "用一句话介绍你自己，并说明你能怎样帮助我整理文件。"));
                 var sw = Stopwatch.StartNew();
                 string deltaLog = "";
-                string reply = AiClient.Chat(cfg, msgs, delegate (string d) { deltaLog += d; }, CancellationToken.None);
+                string thinkLog = "";
+                string finish = "";
+                string reply = AiClient.Chat(cfg, msgs,
+                    delegate (string d) { deltaLog += d; },
+                    delegate (string t) { thinkLog += t; },
+                    delegate (string fr) { finish = fr ?? ""; },
+                    CancellationToken.None);
                 sw.Stop();
                 sb.AppendLine("流式增量累计: " + deltaLog.Length + " 字");
+                sb.AppendLine("思考过程: " + thinkLog.Length + " 字（" + (thinkLog.Length > 0 ? "该模型会先思考，界面已用暗色显示" : "无") + "）");
+                sb.AppendLine("finish_reason: " + (string.IsNullOrEmpty(finish) ? "(未返回)" : finish) + "，maxTokens=" + cfg.MaxTokens);
                 sb.AppendLine("耗时: " + sw.ElapsedMilliseconds + " ms");
                 sb.AppendLine("回复: " + (reply ?? "").Trim());
                 bool ok = !string.IsNullOrWhiteSpace(reply);
+                if (!ok && finish == "length")
+                    sb.AppendLine("诊断: 输出额度（maxTokens=" + cfg.MaxTokens + "）被思考过程耗尽，请调大 maxTokens 或换非思考模型。");
                 sb.AppendLine(ok ? "结果: 通过" : "结果: 失败（空回复）");
                 code = ok ? 0 : 1;
             }

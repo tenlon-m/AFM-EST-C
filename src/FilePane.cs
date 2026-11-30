@@ -34,11 +34,29 @@ namespace AfmEst
         public static bool HasFiles { get { return Paths.Count > 0; } }
     }
 
+    // 键盘呼出右键菜单（Shift+F10 / Apps 键）时 Windows 给的是 WM_CONTEXTMENU(lParam=-1)，
+    // ListView 不把它转成 KeyDown，所以要在 WndProc 里接住，才能让菜单出现在选中项旁边。
+    public class FileListView : ListView
+    {
+        const int WM_CONTEXTMENU = 0x007B;
+        public event Action KeyboardContextMenu;
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == WM_CONTEXTMENU && m.LParam.ToInt64() == -1)
+            {
+                if (KeyboardContextMenu != null) KeyboardContextMenu();
+                return;
+            }
+            base.WndProc(ref m);
+        }
+    }
+
     public class FilePane : UserControl
     {
         public const string ComputerPath = "::computer";
 
-        public ListView List;
+        public FileListView List;
         Panel _header;
         Panel _addrPanel;
         ComboBox _cbDrive;
@@ -67,6 +85,12 @@ namespace AfmEst
         public event Action<List<string>> CompareRequested;
         public event Action<List<string>> AiRequested;
         public event Action<string> StatusMessage;
+        // 当前目录有增删改（含外部程序如资源管理器造成的变化）时通知外面（主窗体用它刷新导航树）
+        public event Action<FilePane> DirectoryChanged;
+
+        FileSystemWatcher _watcher;
+        bool _renaming;                  // 是否正在就地重命名（此时不自动刷新）
+        System.Windows.Forms.Timer _watchTimer;
 
         public string CurrentPath { get { return _path; } }
         public bool IsLeft { get { return _isLeft; } }
@@ -142,7 +166,7 @@ namespace AfmEst
             _addrPanel.Controls.Add(_cbPath);
             _addrPanel.Controls.Add(_cbDrive);
 
-            List = new ListView();
+            List = new FileListView();
             List.Dock = DockStyle.Fill;
             List.View = View.Details;
             List.FullRowSelect = true;
@@ -170,6 +194,7 @@ namespace AfmEst
             List.ColumnWidthChanged += OnColumnWidthChanged;
             List.AfterLabelEdit += OnAfterLabelEdit;
             List.KeyDown += OnListKeyDown;
+            List.KeyboardContextMenu += ShowKeyboardContextMenu;
             List.ItemDrag += OnItemDrag;
             List.DragEnter += OnDragEnter;
             List.DragOver += OnDragEnter;
@@ -312,7 +337,91 @@ namespace AfmEst
             _path = path;
             LoadItems();
             UpdateNavButtons();
+            WatchDirectory();
             if (PathChanged != null) PathChanged(this);
+        }
+
+        // 监视当前目录（只一层）：资源管理器或别处改了东西，窗格立刻反映，不必手动刷新
+        void WatchDirectory()
+        {
+            if (_watcher != null)
+            {
+                try { _watcher.EnableRaisingEvents = false; _watcher.Dispose(); } catch { }
+                _watcher = null;
+            }
+            if (string.IsNullOrEmpty(_path) || _path == ComputerPath || ShellNamespace.IsShellPath(_path)) return;
+            if (!Directory.Exists(_path)) return;
+            try
+            {
+                var w = new FileSystemWatcher(_path);
+                w.NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite
+                                 | NotifyFilters.Size | NotifyFilters.Attributes;
+                w.IncludeSubdirectories = false;
+                FileSystemEventHandler h = delegate { OnFsChanged(); };
+                RenamedEventHandler r = delegate { OnFsChanged(); };
+                w.Created += h;
+                w.Deleted += h;
+                w.Changed += h;
+                w.Renamed += r;
+                w.Error += delegate { OnFsChanged(); };
+                w.EnableRaisingEvents = true;
+                _watcher = w;
+
+            }
+            catch (Exception ex) { Log.Warn("监视目录失败（该位置仍可手动刷新）: " + ex.Message); }
+        }
+
+        void OnFsChanged()
+        {
+            if (IsDisposed) return;
+            try
+            {
+                BeginInvoke(new Action(delegate
+                {
+                    if (IsDisposed) return;
+                    if (_watchTimer == null)
+                    {
+                        _watchTimer = new System.Windows.Forms.Timer { Interval = 350 };
+                        _watchTimer.Tick += delegate
+                        {
+                            _watchTimer.Stop();
+                            RefreshKeepView();
+                            if (DirectoryChanged != null) DirectoryChanged(this);
+                        };
+                    }
+                    _watchTimer.Stop();
+                    _watchTimer.Start();
+                }));
+            }
+            catch { }
+        }
+
+        // 保留选中项、焦点和纵向滚动位置刷新（外部改动/窗口重新激活时用，比 Refresh2 温和）
+        public void RefreshKeepView()
+        {
+            if (IsDisposed) return;
+            if (_renaming) return;   // 正在就地重命名时不刷新，避免打断编辑
+            if (_path == ComputerPath || ShellNamespace.IsShellPath(_path)) { Refresh2(); return; }
+            if (!Directory.Exists(_path))
+            {
+                string up = FsUtil.Parent(_path);
+                Navigate(string.IsNullOrEmpty(up) ? ComputerPath : up);
+                return;
+            }
+            int top = -1;
+            try { if (List.TopItem != null) top = List.TopItem.Index; } catch { }
+            Refresh2();
+            if (top > 0 && top < List.Items.Count) { try { List.EnsureVisible(top); } catch { } }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                if (_watchTimer != null) { try { _watchTimer.Stop(); _watchTimer.Dispose(); } catch { } _watchTimer = null; }
+                if (_watcher != null) { try { _watcher.EnableRaisingEvents = false; _watcher.Dispose(); } catch { } _watcher = null; }
+            }
+            base.Dispose(disposing);
         }
 
         string NormalizePath(string path)
@@ -468,6 +577,38 @@ namespace AfmEst
                 _cbPath.Text = _path == ComputerPath ? "此电脑" : _path;
                 List.Focus();
             }
+        }
+
+        public void ClearSelection()
+        {
+            try { List.SelectedItems.Clear(); } catch { }
+        }
+
+        // 自检用：取某个条目的客户区坐标（模拟把文件拖到它上面）
+        public bool TryGetItemPoint(string fullPath, out Point clientPoint)
+        {
+            clientPoint = Point.Empty;
+            foreach (ListViewItem it in List.Items)
+            {
+                var fi = it.Tag as FileItem;
+                if (fi != null && string.Equals(fi.FullPath, fullPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    var r = it.Bounds;
+                    clientPoint = new Point(r.Left + Math.Max(2, r.Width / 2), r.Top + Math.Max(1, r.Height / 2));
+                    return true;
+                }
+            }
+            return false;
+        }
+        // 自检用：列表里当前是否有这个路径
+        public bool ContainsItem(string fullPath)
+        {
+            foreach (ListViewItem it in List.Items)
+            {
+                var fi = it.Tag as FileItem;
+                if (fi != null && string.Equals(fi.FullPath, fullPath, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+            return false;
         }
 
         public void SelectPath(string fullPath)
@@ -1294,8 +1435,13 @@ namespace AfmEst
             else if (e.KeyCode == Keys.Back) { e.SuppressKeyPress = true; GoUp(); }
             else if (e.KeyCode == Keys.F2) { e.SuppressKeyPress = true; BeginRename(); }
             else if (e.KeyCode == Keys.Delete) { e.SuppressKeyPress = true; DeleteSelected(e.Shift); }
-            else if (e.KeyCode == Keys.F5) { e.SuppressKeyPress = true; Refresh2(); }
-            else if (e.KeyCode == Keys.Apps) { ShowContextMenu(new Point(20, 20)); }
+            else if (e.KeyCode == Keys.F5) { e.SuppressKeyPress = true; RefreshKeepView(); if (DirectoryChanged != null) DirectoryChanged(this); }
+            else if (e.KeyCode == Keys.Apps || (e.Shift && e.KeyCode == Keys.F10))
+            {
+                // 键盘呼出的右键菜单出现在当前选中项旁边（和资源管理器一致），而不是固定钉在左上角
+                e.SuppressKeyPress = true;
+                ShowKeyboardContextMenu();
+            }
             else if (e.KeyCode == Keys.F4 || (e.Control && e.KeyCode == Keys.L)) { e.SuppressKeyPress = true; FocusAddress(); }
             else if (e.Control && e.Shift && e.KeyCode == Keys.N) { e.SuppressKeyPress = true; CreateFolder(); }
             else if (e.Alt && e.KeyCode == Keys.Left) { e.SuppressKeyPress = true; GoBack(); }
@@ -1388,11 +1534,13 @@ namespace AfmEst
             if (ShellNamespace.IsShellPath(_path)) { Msg.Info("此位置仅支持浏览与打开，不能重命名。"); return; }
             if (List.SelectedItems.Count != 1) return;
             List.LabelEdit = true;
+            _renaming = true;
             List.SelectedItems[0].BeginEdit();
         }
 
         void OnAfterLabelEdit(object sender, LabelEditEventArgs e)
         {
+            _renaming = false;
             if (e.Label == null) return;
             var item = List.Items[e.Item];
             var f = item.Tag as FileItem;
@@ -1422,7 +1570,7 @@ namespace AfmEst
             catch (Exception ex)
             {
                 e.CancelEdit = true;
-                Msg.Error("重命名失败：" + ex.Message);
+                Msg.Error(Msg.Friendly(ex, "重命名"));
             }
         }
 
@@ -1436,9 +1584,9 @@ namespace AfmEst
                 Directory.CreateDirectory(target);
                 Refresh2();
                 SelectPath(target);
-                foreach (ListViewItem it in List.SelectedItems) { List.LabelEdit = true; it.BeginEdit(); }
+                foreach (ListViewItem it in List.SelectedItems) { List.LabelEdit = true; _renaming = true; it.BeginEdit(); }
             }
-            catch (Exception ex) { Msg.Error("新建文件夹失败：" + ex.Message); }
+            catch (Exception ex) { Msg.Error(Msg.Friendly(ex, "新建文件夹")); }
         }
 
         public void CreateFile()
@@ -1454,7 +1602,7 @@ namespace AfmEst
                 Refresh2();
                 SelectPath(target);
             }
-            catch (Exception ex) { Msg.Error("新建文件失败：" + ex.Message); }
+            catch (Exception ex) { Msg.Error(Msg.Friendly(ex, "新建文件")); }
         }
 
         public void CopySelected(bool cut)
@@ -1467,15 +1615,31 @@ namespace AfmEst
             if (StatusMessage != null) StatusMessage((cut ? "已剪切 " : "已复制 ") + paths.Count + " 项");
         }
 
+        // 粘贴目标：选中了文件夹就粘进那个文件夹，否则粘到当前目录（与资源管理器一致）
+        public string PasteTargetDirectory()
+        {
+            var items = GetSelectedItems();
+            if (items.Count == 1 && items[0].IsDir && !ShellNamespace.IsShellPath(items[0].FullPath)
+                && Directory.Exists(items[0].FullPath))
+                return items[0].FullPath;
+            return _path;
+        }
+
         public void Paste()
         {
             if (!ClipboardFiles.HasFiles || _path == ComputerPath) return;
             if (ShellNamespace.IsShellPath(_path)) { Msg.Info("此位置仅支持浏览与打开，不能粘贴。"); return; }
+            string dest = PasteTargetDirectory();
+            if (string.IsNullOrEmpty(dest) || !Directory.Exists(dest)) { Msg.Warn("粘贴目标文件夹已不存在，请刷新后重试。"); return; }
             var sources = new List<string>(ClipboardFiles.Paths);
             bool move = ClipboardFiles.Cut;
-            FileOps.Transfer(this, sources.ToArray(), _path, move);
+            string destLabel = string.Equals(dest, _path, StringComparison.OrdinalIgnoreCase)
+                ? "当前文件夹" : "“" + Path.GetFileName(dest.TrimEnd('\\')) + "”";
+            if (StatusMessage != null) StatusMessage((move ? "正在移动到 " : "正在复制到 ") + destLabel + " …");
+            FileOps.Transfer(this, sources.ToArray(), dest, move);
             if (move) { ClipboardFiles.Paths.Clear(); ClipboardFiles.Cut = false; }
             Refresh2();
+            if (!string.Equals(dest, _path, StringComparison.OrdinalIgnoreCase)) SelectPath(dest);
         }
 
         public void DeleteSelected(bool permanent)
@@ -1503,7 +1667,7 @@ namespace AfmEst
                 }
                 Refresh2();
             }
-            catch (Exception ex) { Msg.Error("删除失败：" + ex.Message); }
+            catch (Exception ex) { Msg.Error(Msg.Friendly(ex, "删除")); }
         }
 
         public void ShowPropertiesSelected()
@@ -1525,11 +1689,20 @@ namespace AfmEst
 
         void OnDragEnter(object sender, DragEventArgs e)
         {
-            if (e.Data.GetDataPresent(DataFormats.FileDrop))
+            if (!e.Data.GetDataPresent(DataFormats.FileDrop)) { e.Effect = DragDropEffects.None; return; }
+            bool ctrl = (Control.ModifierKeys & Keys.Control) == Keys.Control;
+            bool shift = (Control.ModifierKeys & Keys.Shift) == Keys.Shift;
+            bool crossVolume = false;
+            try
             {
-                e.Effect = (Control.ModifierKeys & Keys.Control) == Keys.Control ? DragDropEffects.Copy : DragDropEffects.Move;
+                var arr = e.Data.GetData(DataFormats.FileDrop) as string[];
+                if (arr != null && arr.Length > 0 && !string.IsNullOrEmpty(_path))
+                    crossVolume = !string.Equals(Path.GetPathRoot(arr[0]), Path.GetPathRoot(_path), StringComparison.OrdinalIgnoreCase);
             }
-            else e.Effect = DragDropEffects.None;
+            catch { }
+            // 与参考实现一致：默认复制；按住 Shift 才是移动（Ctrl 也强制复制）
+            if (shift) e.Effect = DragDropEffects.Move;
+            else e.Effect = DragDropEffects.Copy;
         }
 
         void OnDragDrop(object sender, DragEventArgs e)
@@ -1538,19 +1711,93 @@ namespace AfmEst
             string[] files = (string[])e.Data.GetData(DataFormats.FileDrop);
             if (files == null || files.Length == 0) return;
             Point pt = List.PointToClient(new Point(e.X, e.Y));
-            ListViewItem target = List.GetItemAt(pt.X, pt.Y);
+            string dest = ResolveDropDirectory(pt);
+            if (string.IsNullOrEmpty(dest)) return;
+            bool ctrl = (Control.ModifierKeys & Keys.Control) == Keys.Control;
+            bool shift = (Control.ModifierKeys & Keys.Shift) == Keys.Shift;
+            // 参考实现（wjssdb-qt6）的做法：不按修饰键时给一次“复制到此处 / 移动到此处”的选择；
+            // Ctrl 直接复制，Shift 直接移动。
+            if (ctrl) { DoDrop(files, dest, false); return; }
+            if (shift) { DoDrop(files, dest, true); return; }
+            ShowDropMenu(files, dest, pt);
+        }
+
+        // 拖放落点所在的目录：落在文件夹上→该文件夹；落在文件上→文件所在目录；空白处→当前目录
+        public string ResolveDropDirectory(Point clientPoint)
+        {
+            if (_path == ComputerPath) return null;
+            if (ShellNamespace.IsShellPath(_path)) return null;
+            ListViewItem target = List.GetItemAt(clientPoint.X, clientPoint.Y);
             string dest = _path;
             if (target != null)
             {
                 var fi = target.Tag as FileItem;
-                if (fi != null && fi.IsDir) dest = fi.FullPath;
+                if (fi != null)
+                {
+                    if (fi.IsDir) dest = fi.FullPath;
+                    else dest = Path.GetDirectoryName(fi.FullPath);
+                }
             }
-            if (dest == ComputerPath) return;
-            bool move = e.Effect == DragDropEffects.Move;
-            var sources = files.Where(x => !string.Equals(Path.GetDirectoryName(x.TrimEnd('\\')), dest, StringComparison.OrdinalIgnoreCase)).ToArray();
-            if (sources.Length == 0) return;
+            if (string.IsNullOrEmpty(dest) || !Directory.Exists(dest)) dest = Directory.Exists(_path) ? _path : null;
+            return dest;
+        }
+
+        void ShowDropMenu(string[] files, string dest, Point clientPoint)
+        {
+            string label = string.Equals(Path.GetFullPath(dest).TrimEnd('\\'), Path.GetFullPath(_path).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)
+                ? "当前文件夹" : "“" + Path.GetFileName(dest.TrimEnd('\\')) + "”";
+            var menu = new ContextMenuStrip();
+            menu.Items.Add(new ToolStripMenuItem("复制到" + label + "（默认）", null, delegate { DoDrop(files, dest, false); }));
+            menu.Items.Add(new ToolStripMenuItem("移动到" + label, null, delegate { DoDrop(files, dest, true); }));
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(new ToolStripMenuItem("取消", null, delegate { }));
+            Theme.Apply(menu);
+            menu.Closed += delegate
+            {
+                var m = menu;
+                BeginInvoke(new Action(delegate { try { m.Dispose(); } catch { } }));
+            };
+            menu.Show(List, clientPoint);
+        }
+
+        // 自检入口（--pastetest）直接调用这里，保证测的就是真实落地逻辑
+        public void HandleDrop(string[] files, Point clientPoint, DragDropEffects effect)
+        {
+            string dest = ResolveDropDirectory(clientPoint);
+            if (string.IsNullOrEmpty(dest)) return;
+            DoDrop(files, dest, effect == DragDropEffects.Move);
+        }
+
+        void DoDrop(string[] files, string dest, bool move)
+        {
+            if (files == null || files.Length == 0) return;
+            if (string.IsNullOrEmpty(dest) || !Directory.Exists(dest)) { Msg.Warn("拖放目标文件夹已不存在，请刷新后重试。"); return; }
+            string destDir = Path.GetFullPath(dest).TrimEnd('\\');
+            var sources = files.Where(delegate (string x)
+            {
+                if (string.IsNullOrEmpty(x)) return false;
+                try
+                {
+                    string p = Path.GetFullPath(x).TrimEnd('\\');
+                    // 丢掉“拖回自己原来所在文件夹”的项
+                    return !string.Equals(Path.GetDirectoryName(p), destDir, StringComparison.OrdinalIgnoreCase);
+                }
+                catch { return false; }
+            }).ToArray();
+            if (sources.Length == 0)
+            {
+                // 与“粘贴到同一目录”的说法保持一致，并明确提示一次，避免用户以为拖放没生效
+                Msg.Info("这些项目已经在该文件夹里了，无需" + (move ? "移动" : "复制") + "。");
+                if (StatusMessage != null) StatusMessage("这些项目已经在该文件夹里了");
+                return;
+            }
+            if (StatusMessage != null)
+                StatusMessage((move ? "正在移动到 " : "正在复制到 ") +
+                    (string.Equals(destDir, Path.GetFullPath(_path).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)
+                        ? "当前文件夹" : "“" + Path.GetFileName(destDir) + "”") + " …");
             FileOps.Transfer(this, sources, dest, move);
             Refresh2();
+            if (DirectoryChanged != null) DirectoryChanged(this);
         }
 
         // ------------------------------------------------------------ context menu
@@ -1576,6 +1823,54 @@ namespace AfmEst
         }
 
         void ShowContextMenu(Point pos)
+        {
+            ContextMenuStrip menu = BuildContextMenu();
+            Theme.Apply(menu);
+            menu.Show(List, pos);
+        }
+
+        // 键盘（Apps 键 / Shift+F10）呼出右键菜单：出现在当前选中项旁边；没有选中项时落在列表左上
+        void ShowKeyboardContextMenu()
+        {
+            List.Focus();
+            var it = List.FocusedItem;
+            if (it == null && List.SelectedItems.Count > 0) it = List.SelectedItems[0];
+            Point at;
+            if (it != null)
+            {
+                int x = Math.Min(it.Bounds.Left + 24, Math.Max(8, List.ClientSize.Width - 40));
+                int y = it.Bounds.Top + Math.Max(2, it.Bounds.Height / 2);
+                at = new Point(x, y);
+            }
+            else at = new Point(24, 24);
+            ShowContextMenu(at);
+        }
+
+        // 自检用：返回当前选择下的右键菜单文字（含“发送到”等子菜单），不弹出
+        public string ContextMenuTextForTest()
+        {
+            ContextMenuStrip menu = BuildContextMenu();
+            var sb = new System.Text.StringBuilder();
+            foreach (ToolStripItem it in menu.Items)
+            {
+                if (it is ToolStripSeparator) continue;
+                var mi = it as ToolStripMenuItem;
+                if (mi != null && mi.DropDownItems.Count > 0)
+                {
+                    var subs = new List<string>();
+                    foreach (ToolStripItem s in mi.DropDownItems)
+                    {
+                        if (s is ToolStripSeparator) continue;
+                        subs.Add(s.Text);
+                    }
+                    sb.Append(mi.Text + "[" + string.Join("/", subs.ToArray()) + "] ");
+                }
+                else sb.Append(it.Text + " ");
+            }
+            return sb.ToString().Trim();
+        }
+
+        ContextMenuStrip BuildContextMenu()
         {
             var items = GetSelectedItems();
             var menu = new ContextMenuStrip();
@@ -1641,6 +1936,19 @@ namespace AfmEst
                 menu.Items.Add(new ToolStripSeparator());
 
                 var sendTo = new ToolStripMenuItem("发送到");
+                var toDesktop = new ToolStripMenuItem("桌面快捷方式", null, delegate
+                {
+                    int ok = 0;
+                    Exception last = null;
+                    foreach (var it in items)
+                    {
+                        try { Shell.DesktopShortcut(it.FullPath); ok++; }
+                        catch (Exception ex) { last = ex; }
+                    }
+                    if (ok > 0 && StatusMessage != null) StatusMessage("已在桌面创建 " + ok + " 个快捷方式");
+                    if (last != null) Msg.Error(Msg.Friendly(last, "创建桌面快捷方式"));
+                });
+                sendTo.DropDownItems.Add(toDesktop);
                 sendTo.DropDownItems.Add("另一窗格", null, delegate
                 {
                     var other = FindOtherPane();
@@ -1653,6 +1961,9 @@ namespace AfmEst
                 foreach (string fav in AppConfig.Favorites)
                     sendTo.DropDownItems.Add(fav, null, delegate { FileOps.Transfer(this, items.Select(x => x.FullPath).ToArray(), fav, false); });
                 menu.Items.Add(sendTo);
+
+                // 固定到“开始”屏幕：用系统自身动词，行为与资源管理器一致
+                AddMenuItem(menu, "固定到“开始”屏幕", delegate { Shell.PinToStart(FindForm(), items[0].FullPath); }, items.Count == 1);
 
                 AddMenuItem(menu, "复制路径", delegate { Shell.CopyText(string.Join("\r\n", items.Select(x => x.FullPath))); });
                 AddMenuItem(menu, "复制文件名", delegate { Shell.CopyText(string.Join("\r\n", items.Select(x => x.Name))); });
@@ -1667,8 +1978,7 @@ namespace AfmEst
                 menu.Items.Add(locate);
                 AddMenuItem(menu, "属性", delegate { Shell.NativeProperties(FindForm(), items[0].FullPath); }, true, false, "Alt+Enter");
             }
-            Theme.Apply(menu);
-            menu.Show(List, pos);
+            return menu;
         }
 
         // shell 命名空间条目（CLSID 路径）交给资源管理器打开
@@ -1679,7 +1989,7 @@ namespace AfmEst
                 bool raw = path.StartsWith("::{", StringComparison.Ordinal) || path.StartsWith("shell:", StringComparison.OrdinalIgnoreCase);
                 System.Diagnostics.Process.Start("explorer.exe", raw ? path : "\"" + path + "\"");
             }
-            catch (Exception ex) { Msg.Error("无法打开：" + ex.Message); }
+            catch (Exception ex) { Msg.Error(Msg.Friendly(ex, "打开")); }
         }
 
         // 打开选中项所在的位置（文件 → 父目录并选中该文件；文件夹 → 父目录并选中该文件夹）
@@ -1764,7 +2074,7 @@ namespace AfmEst
         public static void OpenTerminal(string path)
         {
             try { ProcessStartInfoHelper.Start("cmd.exe", "/k cd /d \"" + path + "\"", path); }
-            catch (Exception ex) { Msg.Error("无法打开终端：" + ex.Message); }
+            catch (Exception ex) { Msg.Error(Msg.Friendly(ex, "打开终端")); }
         }
     }
 

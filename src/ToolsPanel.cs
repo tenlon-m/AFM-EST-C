@@ -505,6 +505,19 @@ namespace AfmEst
                 if (!string.Equals(target, files[i], StringComparison.OrdinalIgnoreCase)) plan.Add(Tuple.Create(files[i], target));
             }
             if (plan.Count == 0) { Msg.Info("没有需要重命名的文件。"); return; }
+            var dupGroups = plan.GroupBy(x => x.Item2, StringComparer.OrdinalIgnoreCase).Where(g => g.Count() > 1).ToList();
+            if (dupGroups.Count > 0)
+            {
+                Msg.Warn("有 " + dupGroups.Count + " 组新文件名重复（例如“" + Path.GetFileName(dupGroups[0].Key) + "”），执行会互相覆盖。\n请调整编号 / 前后缀后重试。");
+                return;
+            }
+            var taken = plan.Where(x => (File.Exists(x.Item2) || Directory.Exists(x.Item2))
+                                        && !plan.Any(y => string.Equals(y.Item1, x.Item2, StringComparison.OrdinalIgnoreCase))).ToList();
+            if (taken.Count > 0)
+            {
+                Msg.Warn("目标名字已被别的文件占用 " + taken.Count + " 个（例如“" + Path.GetFileName(taken[0].Item2) + "”）。\n请调整规则，或先把占用者移走。");
+                return;
+            }
             if (!Msg.YesNo("将重命名 " + plan.Count + " 个文件，继续吗？")) return;
             int done = 0;
             var errors = new StringBuilder();
@@ -599,6 +612,22 @@ namespace AfmEst
             string outDir = _iOutDir.Text.Trim();
             var errors = new StringBuilder();
             int done = 0;
+            bool overwriteImg = true;
+            {
+                int conflicts = 0;
+                foreach (string f in files)
+                {
+                    string ext0 = format == "JPEG" ? ".jpg" : "." + format.ToLowerInvariant();
+                    string dir0 = string.IsNullOrEmpty(outDir) ? Path.GetDirectoryName(f) : outDir;
+                    if (File.Exists(Path.Combine(dir0, Path.GetFileNameWithoutExtension(f) + "_converted" + ext0))) conflicts++;
+                }
+                if (conflicts > 0)
+                {
+                    var r = Msg.AskOverwrite("目标位置已有 " + conflicts + " 个同名转换结果。\n\n是：覆盖\n否：跳过这些文件\n取消：不做任何操作");
+                    if (r == DialogResult.Cancel) return;
+                    overwriteImg = r == DialogResult.Yes;
+                }
+            }
 
             var form = new TaskProgressForm("正在转换图片");
             form.Work = delegate (TaskProgressForm p)
@@ -632,6 +661,7 @@ namespace AfmEst
                             string dir = string.IsNullOrEmpty(outDir) ? Path.GetDirectoryName(f) : outDir;
                             Directory.CreateDirectory(dir);
                             string target = Path.Combine(dir, Path.GetFileNameWithoutExtension(f) + "_converted" + ext);
+                            if (!overwriteImg && File.Exists(target)) { if (resized != null) resized.Dispose(); continue; }
                             SaveImage(work, target, format, quality);
                             if (resized != null) resized.Dispose();
                         }
@@ -674,14 +704,27 @@ namespace AfmEst
             if (files.Count == 0) { Msg.Info("请先添加要合并的文件。"); return; }
             if (files.Count == 1 && !Msg.YesNo("列表只有一个文件，仍要生成合并副本吗？")) return;
             string output = _mOutput.Text.Trim();
+            bool askedByDialog = false;
             if (string.IsNullOrEmpty(output))
             {
                 using (var sfd = new SaveFileDialog { Filter = "所有文件 (*.*)|*.*", FileName = "merged" + Path.GetExtension(files[0]) })
                 {
                     if (sfd.ShowDialog(this) != DialogResult.OK) return;
                     output = sfd.FileName;
+                    askedByDialog = true;
                 }
             }
+            try
+            {
+                string outFull = Path.GetFullPath(output);
+                if (files.Any(f => string.Equals(Path.GetFullPath(f), outFull, StringComparison.OrdinalIgnoreCase)))
+                {
+                    Msg.Warn("输出文件不能是参与合并的源文件之一，请另选一个路径。");
+                    return;
+                }
+                if (!askedByDialog && File.Exists(output) && !Msg.YesNo("输出文件已存在：\n" + output + "\n要覆盖它吗？")) return;
+            }
+            catch (Exception ex) { Msg.Error(Msg.Friendly(ex, "检查输出路径")); return; }
             var form = new TaskProgressForm("正在合并文件");
             form.Work = delegate (TaskProgressForm p)
             {
@@ -718,7 +761,15 @@ namespace AfmEst
             long chunk = (long)_mSplitMB.Value * 1024 * 1024;
             string dir = Path.GetDirectoryName(source);
             string baseName = Path.GetFileName(source);
-            if (!Msg.YesNo("将把 “" + baseName + "” 每 " + _mSplitMB.Value + " MB 分割为一个分片，输出到源目录。继续？")) return;
+            int existedParts = 0;
+            try
+            {
+                foreach (string f in Directory.EnumerateFiles(dir))
+                    if (Path.GetFileName(f).StartsWith(baseName + ".part", StringComparison.OrdinalIgnoreCase)) existedParts++;
+            }
+            catch { }
+            if (!Msg.YesNo("将把 “" + baseName + "” 每 " + _mSplitMB.Value + " MB 分割为一个分片，输出到源目录。"
+                + (existedParts > 0 ? "\n\n注意：目录里已有 " + existedParts + " 个同名分片，会被覆盖。" : "") + "\n继续？")) return;
             var form = new TaskProgressForm("正在分割文件");
             form.Work = delegate (TaskProgressForm p)
             {

@@ -124,7 +124,7 @@ namespace AfmEst
         protected override void OnClosed(EventArgs e)
         {
             base.OnClosed(e);
-            if (_error != null) Msg.Error("操作未完成：" + _error.Message);
+            if (_error != null) Msg.Error(Msg.Friendly(_error, "操作"));
         }
     }
 
@@ -230,20 +230,90 @@ namespace AfmEst
             }
         }
 
+        // 解压默认目标：一般是“压缩包同名子文件夹”；若压缩包内只有一层同名根目录，则直接解到当前目录，避免双层嵌套
+        public static string ExtractTargetDir(string archivePath)
+        {
+            string dir = Path.GetDirectoryName(archivePath);
+            string name = Path.GetFileNameWithoutExtension(archivePath);
+            try
+            {
+                if (string.Equals(Path.GetExtension(archivePath), ".zip", StringComparison.OrdinalIgnoreCase))
+                {
+                    using (var zip = ZipFile.OpenRead(archivePath))
+                    {
+                        string root = null;
+                        bool single = true;
+                        int count = 0;
+                        foreach (var e in zip.Entries)
+                        {
+                            string full = e.FullName.Replace('\\', '/');
+                            int slash = full.IndexOf('/');
+                            if (slash <= 0) { single = false; break; }
+                            string r = full.Substring(0, slash);
+                            if (root == null) root = r;
+                            else if (!string.Equals(root, r, StringComparison.OrdinalIgnoreCase)) { single = false; break; }
+                            count++;
+                        }
+                        if (single && count > 0 && string.Equals(root, name, StringComparison.OrdinalIgnoreCase)) return dir;
+                    }
+                }
+            }
+            catch { }
+            return Path.Combine(dir, name);
+        }
+
         public static void Extract(IWin32Window owner, string archivePath)
         {
             string ext = Path.GetExtension(archivePath).ToLowerInvariant();
-            string defaultDir = Path.Combine(Path.GetDirectoryName(archivePath), Path.GetFileNameWithoutExtension(archivePath));
+            string defaultDir = ExtractTargetDir(archivePath);
+            bool createdDefault = false;
+            try { if (!Directory.Exists(defaultDir)) { Directory.CreateDirectory(defaultDir); createdDefault = true; } }
+            catch (Exception ex) { Msg.Warn(Msg.Friendly(ex, "创建解压目录")); defaultDir = Path.GetDirectoryName(archivePath); }
             using (var fbd = new FolderBrowserDialog())
             {
                 fbd.Description = "选择解压目标文件夹";
                 fbd.ShowNewFolderButton = true;
-                fbd.SelectedPath = Directory.Exists(defaultDir) ? Path.GetDirectoryName(archivePath) : Path.GetDirectoryName(archivePath);
-                if (fbd.ShowDialog(owner) != DialogResult.OK) return;
+                fbd.SelectedPath = defaultDir;
+                if (fbd.ShowDialog(owner) != DialogResult.OK)
+                {
+                    // 取消时把刚建的空文件夹收回，不留垃圾
+                    if (createdDefault)
+                    {
+                        try { if (Directory.Exists(defaultDir) && Directory.GetFileSystemEntries(defaultDir).Length == 0) Directory.Delete(defaultDir); } catch { }
+                    }
+                    return;
+                }
                 string dest = fbd.SelectedPath;
+                if (string.IsNullOrEmpty(dest)) return;
+                try { Directory.CreateDirectory(dest); } catch (Exception ex) { Msg.Error(Msg.Friendly(ex, "创建解压目录")); return; }
+                if (createdDefault && !string.Equals(defaultDir, dest, StringComparison.OrdinalIgnoreCase))
+                {
+                    try { if (Directory.Exists(defaultDir) && Directory.GetFileSystemEntries(defaultDir).Length == 0) Directory.Delete(defaultDir); } catch { }
+                }
+
+                bool overwrite = false;
                 if (ext == ".zip")
                 {
+                    int conflicts = 0;
+                    try
+                    {
+                        using (var zip0 = ZipFile.OpenRead(archivePath))
+                            foreach (var e in zip0.Entries)
+                            {
+                                if (string.IsNullOrEmpty(e.Name)) continue;
+                                if (File.Exists(Path.Combine(dest, e.FullName.Replace('/', '\\')))) conflicts++;
+                            }
+                    }
+                    catch { }
+                    if (conflicts > 0)
+                    {
+                        var r = Msg.AskOverwrite("目标文件夹里已有 " + conflicts + " 个同名文件。\n\n" +
+                                                 "是：覆盖已有文件\n否：跳过这些文件（保留原来的）\n取消：不做任何操作");
+                        if (r == DialogResult.Cancel) return;
+                        overwrite = r == DialogResult.Yes;
+                    }
                     var form = new TaskProgressForm("正在解压");
+                    int skipped = 0;
                     form.Work = delegate (TaskProgressForm p)
                     {
                         using (var zip = ZipFile.OpenRead(archivePath))
@@ -256,6 +326,7 @@ namespace AfmEst
                                 i++;
                                 if (string.IsNullOrEmpty(entry.Name)) continue;
                                 string target = Path.Combine(dest, entry.FullName.Replace('/', '\\'));
+                                if (!overwrite && File.Exists(target)) { skipped++; p.Report("跳过 " + entry.Name, i * 100 / total); continue; }
                                 Directory.CreateDirectory(Path.GetDirectoryName(target));
                                 entry.ExtractToFile(target, true);
                                 p.Report("解压 " + entry.Name, i * 100 / total);
@@ -263,7 +334,7 @@ namespace AfmEst
                         }
                     };
                     form.ShowDialog(owner);
-                    Msg.Info("解压完成：" + dest);
+                    Msg.Info("解压完成：" + dest + (skipped > 0 ? "\n已跳过 " + skipped + " 个同名文件（未覆盖）。" : ""));
                 }
                 else
                 {
@@ -273,7 +344,31 @@ namespace AfmEst
                         Msg.Warn("该格式需要 7-Zip 或 WinRAR 支持。\n请安装 7-Zip 后重试，或先转换为 ZIP。");
                         return;
                     }
-                    ProcessStartInfoHelper.Start(sevenZip, "x \"" + archivePath + "\" -o\"" + dest + "\" -y", Path.GetDirectoryName(archivePath));
+                    bool skipExisting = false;
+                    try
+                    {
+                        if (Directory.GetFileSystemEntries(dest).Length > 0)
+                        {
+                            var r = Msg.AskOverwrite("目标文件夹里已经有内容。\n\n是：覆盖同名文件\n否：跳过同名文件（保留原来的）\n取消：不做任何操作");
+                            if (r == DialogResult.Cancel) return;
+                            skipExisting = r != DialogResult.Yes;
+                        }
+                    }
+                    catch { }
+                    var psi = new System.Diagnostics.ProcessStartInfo(sevenZip,
+                        "x \"" + archivePath + "\" -o\"" + dest + "\" -y " + (skipExisting ? "-aos" : "-aoa"))
+                    { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetDirectoryName(archivePath) };
+                    try
+                    {
+                        using (var proc = System.Diagnostics.Process.Start(psi))
+                        {
+                            proc.WaitForExit(600000);
+                            if (proc.HasExited && proc.ExitCode != 0)
+                                Msg.Warn("解压未完全成功（7-Zip 返回码 " + proc.ExitCode + "）。\n目标文件夹：" + dest + "\n若提示密码，请改用 7-Zip 主程序手动解压。");
+                            else Msg.Info("解压完成：" + dest + (skipExisting ? "\n已跳过同名文件（未覆盖）。" : ""));
+                        }
+                    }
+                    catch (Exception ex) { Msg.Error(Msg.Friendly(ex, "解压")); }
                 }
             }
         }

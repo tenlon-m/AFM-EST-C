@@ -409,7 +409,7 @@ namespace AfmEst
             }
             catch (Exception ex)
             {
-                Msg.Error("删除失败：" + ex.Message + "\n\n提示：删除仅支持 Ollama 服务。");
+                Msg.Error(Msg.Friendly(ex, "删除模型") + "\n\n提示：删除仅支持 Ollama 服务。");
             }
         }
     }

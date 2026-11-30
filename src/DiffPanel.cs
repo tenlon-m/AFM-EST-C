@@ -281,7 +281,7 @@ namespace AfmEst
             }
             catch (Exception ex)
             {
-                Msg.Error("比较失败：" + ex.Message);
+                Msg.Error(Msg.Friendly(ex, "比较"));
             }
         }
 
