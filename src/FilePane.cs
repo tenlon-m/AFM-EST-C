@@ -1,0 +1,1788 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace AfmEst
+{
+    public class FileItem
+    {
+        public string Name;
+        public string FullPath;
+        public string TypeName;
+        public bool IsDir;
+        public long Size;
+        public DateTime Modified;
+        public FileAttributes Attributes;
+        // 选中文件夹时异步算出的“下辖合计大小”，仅用于显示，不参与排序
+        public bool HasComputedSize;
+        public long ComputedSize;
+
+        public bool IsHidden
+        {
+            get { return (Attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0; }
+        }
+    }
+
+    public static class ClipboardFiles
+    {
+        public static List<string> Paths = new List<string>();
+        public static bool Cut;
+        public static bool HasFiles { get { return Paths.Count > 0; } }
+    }
+
+    public class FilePane : UserControl
+    {
+        public const string ComputerPath = "::computer";
+
+        public ListView List;
+        Panel _header;
+        Panel _addrPanel;
+        ComboBox _cbDrive;
+        ComboBox _cbPath;
+        ToolStrip _nav;
+        ToolStripButton _btnBack, _btnForward, _btnUp;
+        ToolStripDropDownButton _btnView, _btnGroup;
+
+        string _path = "";
+        List<FileItem> _items = new List<FileItem>();
+        readonly List<string> _history = new List<string>();
+        int _histIndex = -1;
+        int _loadVersion;
+        int _sortColumn = 0;
+        int _sortDir;            // 0 = 原序（不排序），1 = 正序，2 = 倒序
+        string _colVisible = "111";   // 本窗格的列显隐：修改日期 / 类型 / 大小
+        bool _active;
+        bool _suppressNavigate;
+        readonly bool _isLeft;
+
+        public event Action<FilePane> PaneActivated;
+        public event Action<FilePane> SelectionInfoChanged;
+        public event Action<FilePane> PathChanged;
+        public event Action<FilePane> ColumnVisibilityChanged;
+        public event Action<string> PreviewRequested;
+        public event Action<List<string>> CompareRequested;
+        public event Action<List<string>> AiRequested;
+        public event Action<string> StatusMessage;
+
+        public string CurrentPath { get { return _path; } }
+        public bool IsLeft { get { return _isLeft; } }
+
+        public FilePane(bool isLeft)
+        {
+            _isLeft = isLeft;
+            BuildUi();
+        }
+
+        void BuildUi()
+        {
+            BackColor = Theme.P.Window;
+            Padding = new Padding(0);
+
+            _header = new Panel { Dock = DockStyle.Top, Height = 3, BackColor = Theme.P.Border };
+            if (_isLeft) _header.Padding = new Padding(0);
+
+            _nav = new ToolStrip();
+            _nav.Dock = DockStyle.Top;
+            _nav.GripStyle = ToolStripGripStyle.Hidden;
+            _nav.RenderMode = ToolStripRenderMode.Professional;
+            _nav.Padding = new Padding(4, 2, 4, 2);
+            _nav.AutoSize = false;
+            _nav.Height = 32;
+
+            _btnBack = NavButton("\uE72B", "后退 (Alt+←)", delegate { GoBack(); });
+            _btnForward = NavButton("\uE72A", "前进 (Alt+→)", delegate { GoForward(); });
+            _btnUp = NavButton("\uE74A", "向上 (Backspace)", delegate { GoUp(); });
+            var btnRefresh = NavButton("\uE72C", "刷新 (F5)", delegate { Refresh2(); });
+            var btnHome = NavButton("\uE80F", "打开用户主目录", delegate { Navigate(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)); });
+            var btnComputer = NavButton("\uE977", "此电脑", delegate { Navigate(ComputerPath); });
+
+            _btnView = new ToolStripDropDownButton();
+            _btnView.Text = "视图";
+            _btnView.ToolTipText = "视图模式";
+            _btnView.ShowDropDownArrow = true;
+            AddViewItems();
+
+            _btnGroup = new ToolStripDropDownButton();
+            _btnGroup.Text = "分组";
+            _btnGroup.ToolTipText = "分组方式";
+            AddGroupItems();
+
+            _nav.Items.AddRange(new ToolStripItem[] { _btnBack, _btnForward, _btnUp, btnRefresh, new ToolStripSeparator(), btnHome, btnComputer, new ToolStripSeparator(), _btnView, _btnGroup });
+            _nav.Enter += delegate { Activate(); };
+
+            _addrPanel = new Panel { Dock = DockStyle.Top, Height = 32, Padding = new Padding(6, 3, 6, 3) };
+
+            _cbDrive = new ComboBox();
+            _cbDrive.DropDownStyle = ComboBoxStyle.DropDownList;
+            _cbDrive.Width = 132;
+            _cbDrive.Dock = DockStyle.Left;
+            _cbDrive.DropDown += delegate { FillDrives(); };
+            _cbDrive.Enter += delegate { Activate(); };
+            _cbDrive.SelectedIndexChanged += OnDriveSelected;
+            _cbDrive.Font = new Font("Microsoft YaHei UI", 9f);
+
+            _cbPath = new ComboBox();
+            _cbPath.Dock = DockStyle.Fill;
+            _cbPath.FlatStyle = FlatStyle.Flat;
+            _cbPath.Font = new Font("Microsoft YaHei UI", 9f);
+            _cbPath.AutoCompleteMode = AutoCompleteMode.SuggestAppend;
+            _cbPath.AutoCompleteSource = AutoCompleteSource.FileSystem;
+            _cbPath.KeyDown += OnPathKeyDown;
+            _cbPath.Enter += delegate { Activate(); };
+            _cbPath.DropDown += delegate { FillPathHistory(); };
+            _cbPath.Click += delegate
+            {
+                if (_cbPath.SelectionLength == 0) _cbPath.SelectAll();
+            };
+
+            _addrPanel.Controls.Add(_cbPath);
+            _addrPanel.Controls.Add(_cbDrive);
+
+            List = new ListView();
+            List.Dock = DockStyle.Fill;
+            List.View = View.Details;
+            List.FullRowSelect = true;
+            List.HideSelection = false;
+            List.MultiSelect = true;
+            List.LabelEdit = true;
+            List.AllowColumnReorder = false;
+            List.ShowItemToolTips = true;
+            List.ShowGroups = false;
+            List.BorderStyle = BorderStyle.None;
+            List.Font = new Font("Microsoft YaHei UI", AppConfig.FontSize);
+            List.SmallImageList = IconCache.Small;
+            List.LargeImageList = IconCache.Large;
+            List.Columns.Add("名称", 300, HorizontalAlignment.Left);
+            List.Columns.Add("修改日期", 145, HorizontalAlignment.Left);
+            List.Columns.Add("类型", 130, HorizontalAlignment.Left);
+            List.Columns.Add("大小", 90, HorizontalAlignment.Right);
+            List.AllowDrop = true;
+
+            List.ItemActivate += delegate { OpenSelected(); };
+            List.MouseWheel += OnListMouseWheel;
+            List.MouseUp += OnListMouseUp;
+            List.ItemSelectionChanged += delegate { RaiseSelection(); };
+            List.ColumnClick += OnColumnClick;
+            List.ColumnWidthChanged += OnColumnWidthChanged;
+            List.AfterLabelEdit += OnAfterLabelEdit;
+            List.KeyDown += OnListKeyDown;
+            List.ItemDrag += OnItemDrag;
+            List.DragEnter += OnDragEnter;
+            List.DragOver += OnDragEnter;
+            List.DragDrop += OnDragDrop;
+            List.Resize += delegate { AdjustColumns(); };
+            List.MouseDown += delegate { Activate(); };
+
+            Controls.Add(List);
+            Controls.Add(_addrPanel);
+            Controls.Add(_nav);
+            Controls.Add(_header);
+
+            SetStyle(ControlStyles.OptimizedDoubleBuffer, true);
+            UpdateViewChecks();
+            FillDrives();
+        }
+
+        ToolStripButton NavButton(string glyph, string tip, EventHandler click)
+        {
+            var b = new ToolStripButton();
+            b.Text = glyph;
+            b.ToolTipText = tip;
+            b.Font = new Font("Segoe MDL2 Assets", 11f);
+            b.DisplayStyle = ToolStripItemDisplayStyle.Text;
+            b.AutoSize = false;
+            b.Width = 30;
+            b.Height = 26;
+            b.Click += click;
+            b.Margin = new Padding(0, 1, 1, 1);
+            return b;
+        }
+
+        void AddViewItems()
+        {
+            AddViewItem("大图标", "large");
+            AddViewItem("详细信息", "details");
+            AddViewItem("列表", "list");
+            AddViewItem("平铺", "tile");
+            AddViewItem("缩略图", "thumb");
+        }
+
+        void AddViewItem(string text, string key)
+        {
+            var mi = new ToolStripMenuItem(text);
+            mi.Tag = key;
+            mi.Click += delegate { SetViewMode(key); };
+            _btnView.DropDownItems.Add(mi);
+        }
+
+        void AddGroupItems()
+        {
+            AddGroupItem("无分组", "none");
+            AddGroupItem("按类型", "type");
+            AddGroupItem("按修改日期", "date");
+            AddGroupItem("按大小", "size");
+        }
+
+        void AddGroupItem(string text, string key)
+        {
+            var mi = new ToolStripMenuItem(text);
+            mi.Tag = key;
+            mi.Click += delegate { SetGroupMode(key); };
+            _btnGroup.DropDownItems.Add(mi);
+        }
+
+        void UpdateViewChecks()
+        {
+            foreach (ToolStripItem it in _btnView.DropDownItems)
+            {
+                var mi = it as ToolStripMenuItem;
+                if (mi != null) mi.Checked = string.Equals(Convert.ToString(mi.Tag), AppConfig.ViewMode, StringComparison.OrdinalIgnoreCase);
+            }
+            foreach (ToolStripItem it in _btnGroup.DropDownItems)
+            {
+                var mi = it as ToolStripMenuItem;
+                if (mi != null) mi.Checked = string.Equals(Convert.ToString(mi.Tag), AppConfig.GroupMode, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+
+        public void ApplyTheme()
+        {
+            BackColor = Theme.P.Window;
+            _header.BackColor = _active ? Theme.P.Accent : Theme.P.Border;
+            _nav.BackColor = Theme.P.Toolbar;
+            _nav.ForeColor = Theme.P.Text;
+            _nav.Renderer = new FlatToolStripRenderer();
+            _addrPanel.BackColor = Theme.P.Toolbar;
+            _cbDrive.BackColor = Theme.P.Surface;
+            _cbDrive.ForeColor = Theme.P.Text;
+            _cbPath.BackColor = Theme.P.Surface;
+            _cbPath.ForeColor = Theme.P.Text;
+            List.BackColor = Theme.P.Surface;
+            List.ForeColor = Theme.P.Text;
+        }
+
+        public void SetActive(bool active)
+        {
+            _active = active;
+            _header.BackColor = active ? Theme.P.Accent : Theme.P.Border;
+            _header.Height = active ? 3 : 2;
+        }
+
+        public void Activate()
+        {
+            if (_active) return;
+            if (PaneActivated != null) PaneActivated(this);
+        }
+
+        // ------------------------------------------------------------ navigation
+        public void Navigate(string path, bool addHistory = true)
+        {
+            path = NormalizePath(path);
+            if (path == null) return;
+            if (path != ComputerPath && !ShellNamespace.IsShellPath(path))
+            {
+                if (File.Exists(path))
+                {
+                    string parent = Path.GetDirectoryName(path);
+                    if (!string.IsNullOrEmpty(parent))
+                    {
+                        Navigate(parent, addHistory);
+                        SelectPath(path);
+                        return;
+                    }
+                }
+                if (!Directory.Exists(path))
+                {
+                    if (StatusMessage != null) StatusMessage("路径不存在：" + path);
+                    return;
+                }
+            }
+            if (addHistory)
+            {
+                if (_histIndex < _history.Count - 1)
+                    _history.RemoveRange(_histIndex + 1, _history.Count - _histIndex - 1);
+                if (_history.Count == 0 || !string.Equals(_history[_history.Count - 1], path, StringComparison.OrdinalIgnoreCase))
+                    _history.Add(path);
+                _histIndex = _history.Count - 1;
+            }
+            _path = path;
+            LoadItems();
+            UpdateNavButtons();
+            if (PathChanged != null) PathChanged(this);
+        }
+
+        string NormalizePath(string path)
+        {
+            if (path == null) return null;
+            path = path.Trim().Trim('"');
+            if (path.Length == 0) return null;
+            if (path == ComputerPath || path == "此电脑" || path == "计算机") return ComputerPath;
+            if (path == "回收站") return ShellNamespace.Recycle;
+            if (path == "网络") return ShellNamespace.Network;
+            if (path == "控制面板") return ShellNamespace.ControlPanel;
+            if (ShellNamespace.IsShellPath(path)) return path.Length > 3 && path.EndsWith("\\") ? path.TrimEnd('\\') : path;
+            path = Environment.ExpandEnvironmentVariables(path);
+            if (path.StartsWith("~")) path = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile) + path.Substring(1);
+            try
+            {
+                if (!Path.IsPathRooted(path) && _path != ComputerPath && Directory.Exists(_path))
+                    path = Path.GetFullPath(Path.Combine(_path, path));
+                else
+                    path = Path.GetFullPath(path);
+            }
+            catch { }
+            if (path.Length > 3) path = path.TrimEnd('\\');
+            return path;
+        }
+
+        public void GoBack()
+        {
+            if (_histIndex <= 0) return;
+            _histIndex--;
+            Navigate(_history[_histIndex], false);
+            UpdateNavButtons();
+        }
+
+        public void GoForward()
+        {
+            if (_histIndex >= _history.Count - 1) return;
+            _histIndex++;
+            Navigate(_history[_histIndex], false);
+            UpdateNavButtons();
+        }
+
+        public void GoUp()
+        {
+            if (_path == ComputerPath) return;
+            if (ShellNamespace.IsShellPath(_path)) { Navigate(ComputerPath); return; }
+            if (FsUtil.IsDriveRoot(_path))
+            {
+                Navigate(ComputerPath);
+                return;
+            }
+            string parent = FsUtil.Parent(_path);
+            if (parent != null) Navigate(parent);
+        }
+
+        void UpdateNavButtons()
+        {
+            _btnBack.Enabled = _histIndex > 0;
+            _btnForward.Enabled = _histIndex < _history.Count - 1;
+            _btnUp.Enabled = _path != ComputerPath;
+            string display = _path == ComputerPath ? "此电脑"
+                : (ShellNamespace.IsShellPath(_path) ? ShellNamespace.TitleOf(_path) : _path);
+            _suppressNavigate = true;
+            _cbPath.Text = display;
+            _suppressNavigate = false;
+            SyncDriveCombo();
+        }
+
+        void OnDriveSelected(object sender, EventArgs e)
+        {
+            // 程序内部同步盘符（SyncDriveCombo / FillDrives）时不要触发导航，
+            // 否则切到别的盘会把窗格跳到盘符根目录
+            if (_suppressNavigate || !_cbDrive.Focused) return;
+            var entry = _cbDrive.SelectedItem as DriveEntry;
+            if (entry == null) return;
+            Navigate(entry.Root);
+        }
+
+        void SyncDriveCombo()
+        {
+            string root = null;
+            if (_path == ComputerPath || ShellNamespace.IsShellPath(_path)) root = ComputerPath;
+            else { try { root = Path.GetPathRoot(_path); } catch { } }
+            if (string.IsNullOrEmpty(root)) return;
+            foreach (object o in _cbDrive.Items)
+            {
+                var d = o as DriveEntry;
+                if (d != null && string.Equals(d.Root, root, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (_cbDrive.SelectedItem != o)
+                    {
+                        _suppressNavigate = true;
+                        _cbDrive.SelectedItem = o;
+                        _suppressNavigate = false;
+                    }
+                    return;
+                }
+            }
+        }
+
+        void FillDrives()
+        {
+            string current = _cbDrive.SelectedItem == null ? null : ((DriveEntry)_cbDrive.SelectedItem).Root;
+            _suppressNavigate = true;
+            _cbDrive.Items.Clear();
+            _cbDrive.Items.Add(new DriveEntry { Text = "此电脑", Root = ComputerPath });
+            try
+            {
+                foreach (var d in DriveInfo.GetDrives())
+                {
+                    if (!d.IsReady && d.DriveType == DriveType.NoRootDirectory) continue;
+                    string label = "";
+                    try { label = d.IsReady ? d.VolumeLabel : ""; } catch { }
+                    string text = (string.IsNullOrEmpty(label) ? (d.DriveType == DriveType.Fixed ? "本地磁盘" : d.DriveType.ToString()) : label) + " (" + d.Name.TrimEnd('\\') + ")";
+                    _cbDrive.Items.Add(new DriveEntry { Text = text, Root = d.Name });
+                }
+            }
+            catch (Exception ex) { Log.Warn("枚举驱动器失败: " + ex.Message); }
+            _cbDrive.DisplayMember = "Text";
+            if (current != null)
+            {
+                foreach (object o in _cbDrive.Items)
+                    if (string.Equals(((DriveEntry)o).Root, current, StringComparison.OrdinalIgnoreCase)) { _cbDrive.SelectedItem = o; break; }
+            }
+            else if (_cbDrive.Items.Count > 0) _cbDrive.SelectedIndex = 0;
+            _suppressNavigate = false;
+        }
+
+        // 供外部（设备插入/移除）刷新盘符下拉，保留当前选择
+        public void RefreshDrives() { FillDrives(); }
+
+        void FillPathHistory()
+        {
+            string cur = _cbPath.Text;
+            _cbPath.Items.Clear();
+            foreach (string h in _history) _cbPath.Items.Add(h == ComputerPath ? "此电脑" : h);
+            foreach (string f in AppConfig.Favorites) if (!_cbPath.Items.Contains(f)) _cbPath.Items.Add(f);
+            _cbPath.Text = cur;
+        }
+
+        void OnPathKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Enter)
+            {
+                e.SuppressKeyPress = true;
+                string text = _cbPath.Text;
+                if (string.IsNullOrWhiteSpace(text)) return;
+                Navigate(text);
+                List.Focus();
+            }
+            else if (e.KeyCode == Keys.Escape)
+            {
+                _cbPath.Text = _path == ComputerPath ? "此电脑" : _path;
+                List.Focus();
+            }
+        }
+
+        public void SelectPath(string fullPath)
+        {
+            foreach (ListViewItem it in List.Items)
+            {
+                var fi = it.Tag as FileItem;
+                if (fi != null && string.Equals(fi.FullPath, fullPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    it.Selected = true;
+                    it.Focused = true;
+                    it.EnsureVisible();
+                    return;
+                }
+            }
+        }
+
+        // ------------------------------------------------------------ loading
+        public void Refresh2()
+        {
+            if (_path == ComputerPath || ShellNamespace.IsShellPath(_path)) { LoadItems(); return; }
+            if (!Directory.Exists(_path)) { Navigate(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)); return; }
+            LoadItems();
+        }
+
+        void LoadItems()
+        {
+            int ver = ++_loadVersion;
+            string path = _path;
+            List<string> selected = GetSelectedPaths();
+            string focused = List.FocusedItem == null ? null : ((FileItem)List.FocusedItem.Tag).FullPath;
+
+            if (path == ComputerPath)
+            {
+                var drives = new List<FileItem>();
+                try
+                {
+                    foreach (var d in DriveInfo.GetDrives())
+                    {
+                        long total = 0, free = 0;
+                        try { if (d.IsReady) { total = d.TotalSize; free = d.TotalFreeSpace; } } catch { }
+                        string label = "";
+                        try { label = d.IsReady ? d.VolumeLabel : ""; } catch { }
+                        string name = (string.IsNullOrEmpty(label) ? (d.DriveType == DriveType.Fixed ? "本地磁盘" : d.DriveType == DriveType.Removable ? "可移动磁盘" : d.DriveType.ToString()) : label) + " (" + d.Name.TrimEnd('\\') + ")";
+                        drives.Add(new FileItem
+                        {
+                            Name = name,
+                            FullPath = d.Name,
+                            IsDir = true,
+                            TypeName = "驱动器",
+                            Size = total,
+                            Modified = DateTime.MinValue,
+                            Attributes = FileAttributes.Directory,
+                        });
+                    }
+                }
+                catch (Exception ex) { Log.Warn(ex.Message); }
+                ApplyItems(drives, selected, focused);
+                return;
+            }
+
+            if (ShellNamespace.IsShellPath(path))
+            {
+                ApplyItems(ShellNamespace.List(path), selected, focused);
+                return;
+            }
+
+            List<FileItem> result = new List<FileItem>();
+            string error = null;
+            try
+            {
+                var di = new DirectoryInfo(path);
+                foreach (var fsi in di.EnumerateFileSystemInfos())
+                {
+                    try
+                    {
+                        bool hidden = (fsi.Attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0;
+                        if (hidden && !AppConfig.ShowHidden) continue;
+                        var fd = fsi as FileInfo;
+                        var item = new FileItem();
+                        item.Name = fsi.Name;
+                        item.FullPath = fsi.FullName;
+                        item.Attributes = fsi.Attributes;
+                        item.Modified = fsi.LastWriteTime;
+                        item.IsDir = fd == null;
+                        if (fd != null)
+                        {
+                            item.Size = fd.Length;
+                            item.TypeName = TypeNameOf(fsi.Extension, fsi.Name);
+                        }
+                        else
+                        {
+                            item.Size = -1;
+                            item.TypeName = "文件夹";
+                        }
+                        result.Add(item);
+                    }
+                    catch (Exception ex) { Log.Warn("读取项失败: " + ex.Message); }
+                }
+            }
+            catch (Exception ex) { error = ex.Message; }
+
+            if (ver != _loadVersion) return;
+            ApplyItems(result, selected, focused);
+            if (error != null && StatusMessage != null) StatusMessage("无法读取目录：" + error);
+            if (!AppConfig.ShowHidden)
+            {
+                // keep behavior consistent with explorer: hidden items skipped
+            }
+        }
+
+        static string TypeNameOf(string ext, string name)
+        {
+            if (string.IsNullOrEmpty(ext)) return "文件";
+            string e = ext.ToLowerInvariant();
+            switch (e)
+            {
+                case ".txt": return "文本文档";
+                case ".md": return "Markdown 文档";
+                case ".log": return "日志文件";
+                case ".pdf": return "PDF 文档";
+                case ".doc": case ".docx": return "Word 文档";
+                case ".xls": case ".xlsx": case ".csv": return "Excel 工作表";
+                case ".ppt": case ".pptx": return "PowerPoint 演示文稿";
+                case ".jpg": case ".jpeg": return "JPEG 图片";
+                case ".png": return "PNG 图片";
+                case ".gif": return "GIF 图片";
+                case ".bmp": return "位图";
+                case ".ico": return "图标";
+                case ".webp": return "WebP 图片";
+                case ".mp3": return "MP3 音频";
+                case ".wav": return "WAV 音频";
+                case ".flac": return "FLAC 音频";
+                case ".mp4": return "MP4 视频";
+                case ".mkv": return "MKV 视频";
+                case ".avi": return "AVI 视频";
+                case ".zip": return "ZIP 压缩文件";
+                case ".rar": return "RAR 压缩文件";
+                case ".7z": return "7Z 压缩文件";
+                case ".tar": return "TAR 归档";
+                case ".gz": return "GZ 压缩文件";
+                case ".exe": return "应用程序";
+                case ".msi": return "安装程序";
+                case ".lnk": return "快捷方式";
+                case ".dll": return "应用程序扩展";
+                case ".cs": return "C# 源文件";
+                case ".py": return "Python 源文件";
+                case ".js": return "JavaScript 文件";
+                case ".json": return "JSON 文件";
+                case ".xml": return "XML 文档";
+                case ".html": case ".htm": return "HTML 文档";
+                case ".css": return "样式表";
+                case ".ini": case ".cfg": case ".conf": return "配置文件";
+                case ".bat": case ".cmd": return "批处理文件";
+                case ".ps1": return "PowerShell 脚本";
+                case ".iso": return "光盘映像";
+                default: return e.TrimStart('.').ToUpperInvariant() + " 文件";
+            }
+        }
+
+        void ApplyItems(List<FileItem> items, List<string> selected, string focused)
+        {
+            _items = items;
+            SortItems();
+            List.BeginUpdate();
+            try
+            {
+                List.Items.Clear();
+                foreach (ListViewGroup g in List.Groups) { }
+                List.Groups.Clear();
+                BuildGroups(items);
+                foreach (var f in items)
+                {
+                    var lvi = new ListViewItem(f.Name);
+                    lvi.Tag = f;
+                    string ip = string.IsNullOrEmpty(f.FullPath) ? f.Name : f.FullPath;
+                    lvi.ImageIndex = ip.StartsWith("::{", StringComparison.Ordinal)
+                        ? IconCache.NamespaceIndex(ip, false, f.IsDir)
+                        : IconCache.SmallIndex(ip, f.IsDir);
+                    lvi.SubItems.Add(f.Modified.Year > 1900 ? Fmt.DateTime2(f.Modified) : "");
+                    lvi.SubItems.Add(f.TypeName);
+                    lvi.SubItems.Add(f.IsDir ? (f.TypeName == "驱动器" && f.Size > 0 ? Fmt.Size(f.Size) : "") : Fmt.Size(f.Size));
+                    if (f.IsHidden) lvi.ForeColor = Theme.P.SubtleText;
+                    lvi.ToolTipText = f.IsDir ? f.FullPath : f.FullPath + "\n" + Fmt.Size(f.Size) + "  ·  " + Fmt.DateTime2(f.Modified);
+                    lvi.Group = GroupOf(f);
+                    List.Items.Add(lvi);
+                }
+            }
+            finally { List.EndUpdate(); }
+
+            ApplyViewMode();
+            if (selected != null && selected.Count > 0)
+            {
+                var set = new HashSet<string>(selected, StringComparer.OrdinalIgnoreCase);
+                foreach (ListViewItem it in List.Items)
+                {
+                    var fi = it.Tag as FileItem;
+                    if (fi != null && set.Contains(fi.FullPath)) it.Selected = true;
+                }
+            }
+            if (focused != null) SelectPath(focused);
+            RaiseSelection();
+            UpdateCounts();
+        }
+
+        void UpdateCounts()
+        {
+            if (StatusMessage != null)
+            {
+                int folders = _items.Count(x => x.IsDir);
+                int files = _items.Count - folders;
+                string msg = folders + " 个文件夹, " + files + " 个文件";
+                StatusMessage(msg);
+            }
+        }
+
+        ListViewGroup GroupOf(FileItem f)
+        {
+            if (AppConfig.GroupMode == "none" || List.Groups.Count == 0) return null;
+            string key = GroupKey(f);
+            foreach (ListViewGroup g in List.Groups)
+                if (g.Header == key) return g;
+            return null;
+        }
+
+        void BuildGroups(List<FileItem> items)
+        {
+            if (AppConfig.GroupMode == "none") { List.ShowGroups = false; return; }
+            List.ShowGroups = true;
+            var keys = new List<string>();
+            foreach (var f in items)
+            {
+                string k = GroupKey(f);
+                if (!keys.Contains(k)) keys.Add(k);
+            }
+            keys.Sort(NaturalComparer.Instance);
+            foreach (string k in keys) List.Groups.Add(new ListViewGroup(k, HorizontalAlignment.Left));
+        }
+
+        string GroupKey(FileItem f)
+        {
+            switch (AppConfig.GroupMode)
+            {
+                case "type":
+                    if (f.IsDir) return "文件夹";
+                    string ext = Path.GetExtension(f.Name);
+                    return string.IsNullOrEmpty(ext) ? "其他文件" : ext.TrimStart('.').ToUpperInvariant() + " 文件";
+                case "date":
+                    if (f.Modified.Year < 1900) return "未知日期";
+                    DateTime today = DateTime.Today;
+                    if (f.Modified.Date == today) return "今天";
+                    if (f.Modified.Date == today.AddDays(-1)) return "昨天";
+                    if (f.Modified > today.AddDays(-7)) return "本周早些时候";
+                    if (f.Modified > today.AddMonths(-1)) return "上个月";
+                    if (f.Modified.Year == today.Year) return "今年早些时候";
+                    return f.Modified.Year + " 年";
+                case "size":
+                    if (f.IsDir) return "文件夹";
+                    long s = f.Size;
+                    if (s == 0) return "空文件";
+                    if (s < 16 * 1024) return "很小 (0 - 16 KB)";
+                    if (s < 1024 * 1024) return "小 (16 KB - 1 MB)";
+                    if (s < 16 * 1024 * 1024) return "中 (1 - 16 MB)";
+                    if (s < 128 * 1024 * 1024) return "大 (16 - 128 MB)";
+                    return "很大 (128 MB 以上)";
+                default: return "";
+            }
+        }
+
+        void SortItems()
+        {
+            // 原序：目录在前 + 名称自然序（不加排序箭头）
+            if (_sortDir == 0)
+            {
+                _items.Sort(delegate (FileItem a, FileItem b)
+                {
+                    if (a.IsDir != b.IsDir) return a.IsDir ? -1 : 1;
+                    return Native.StrCmpLogicalW(a.Name, b.Name);
+                });
+                return;
+            }
+            Comparison<FileItem> cmp;
+            int col = _sortColumn;
+            bool asc = _sortDir == 1;
+            if (col == 0)
+                cmp = delegate (FileItem a, FileItem b) { int r = Native.StrCmpLogicalW(a.Name, b.Name); return asc ? r : -r; };
+            else if (col == 1)
+                cmp = delegate (FileItem a, FileItem b) { int r = a.Modified.CompareTo(b.Modified); return asc ? r : -r; };
+            else if (col == 2)
+                cmp = delegate (FileItem a, FileItem b) { int r = string.Compare(a.TypeName, b.TypeName, StringComparison.CurrentCulture); return asc ? r : -r; };
+            else
+                cmp = delegate (FileItem a, FileItem b) { int r = a.Size.CompareTo(b.Size); return asc ? r : -r; };
+
+            _items.Sort(delegate (FileItem a, FileItem b)
+            {
+                if (a.IsDir != b.IsDir) return a.IsDir ? -1 : 1;
+                int r = cmp(a, b);
+                if (r == 0) r = Native.StrCmpLogicalW(a.Name, b.Name);
+                return r;
+            });
+        }
+
+        void OnColumnClick(object sender, ColumnClickEventArgs e)
+        {
+            CycleSort(e.Column);
+        }
+
+        // 点击列头：同列三态循环（正序 → 倒序 → 原序），换列则从正序开始
+        public void CycleSort(int column)
+        {
+            // 三态循环：点一次 正序 → 再点 倒序 → 再点 原序 → 正序 …
+            if (column == _sortColumn) _sortDir = (_sortDir + 1) % 3;
+            else { _sortColumn = column; _sortDir = 1; }
+            var selected = GetSelectedPaths();
+            var focused = List.FocusedItem == null ? null : ((FileItem)List.FocusedItem.Tag).FullPath;
+            SortItems();
+            ApplyItems(_items, selected, focused);
+            HeaderSort.SetArrow(List, _sortDir == 0 ? -1 : _sortColumn, _sortDir == 1);
+            if (StatusMessage != null)
+                StatusMessage(_sortDir == 0 ? "排序：原序（目录在前 + 名称自然序）"
+                    : "排序：" + new[] { "名称", "修改日期", "类型", "大小" }[Math.Min(_sortColumn, 3)] + (_sortDir == 1 ? " 正序" : " 倒序"));
+        }
+
+        // ------------------------------------------------------------ view modes
+        public void SetViewMode(string mode)
+        {
+            AppConfig.ViewMode = mode;
+            UpdateViewChecks();
+            ApplyViewMode();
+            if (PathChanged != null) PathChanged(this);
+        }
+
+        void ApplyViewMode()
+        {
+            switch (AppConfig.ViewMode)
+            {
+                case "large": List.View = View.LargeIcon; List.ShowGroups = AppConfig.GroupMode != "none"; break;
+                case "list": List.View = View.List; List.ShowGroups = false; break;
+                case "tile": List.View = View.Tile; List.ShowGroups = AppConfig.GroupMode != "none"; break;
+                case "thumb": List.View = View.LargeIcon; List.ShowGroups = AppConfig.GroupMode != "none"; break;
+                default: List.View = View.Details; List.ShowGroups = AppConfig.GroupMode != "none"; break;
+            }
+            if (List.View == View.LargeIcon || List.View == View.Tile)
+            {
+                foreach (ListViewItem it in List.Items)
+                {
+                    var f = it.Tag as FileItem;
+                    it.ImageIndex = IconCache.LargeIndex(f.FullPath, f.IsDir);
+                    it.ImageKey = null;
+                }
+            }
+            else if (List.View == View.List)
+            {
+                foreach (ListViewItem it in List.Items)
+                {
+                    var f = it.Tag as FileItem;
+                    it.ImageIndex = IconCache.SmallIndex(f.FullPath, f.IsDir);
+                }
+            }
+            if (AppConfig.ViewMode == "thumb") StartThumbnails();
+            AdjustColumns();
+        }
+
+        void StartThumbnails()
+        {
+            var targets = new List<FileItem>();
+            foreach (var f in _items)
+            {
+                if (f.IsDir) continue;
+                string ext = Path.GetExtension(f.Name).ToLowerInvariant();
+                if (ext == ".jpg" || ext == ".jpeg" || ext == ".png" || ext == ".bmp" || ext == ".gif" || ext == ".ico" || ext == ".webp")
+                    targets.Add(f);
+                if (targets.Count >= 300) break;
+            }
+            if (targets.Count == 0) return;
+            ThreadPool.QueueUserWorkItem(delegate(object _st)
+            {
+                foreach (var f in targets)
+                {
+                    Image th;
+                    try { th = IconCache.GetThumbnail(f.FullPath, 96); }
+                    catch { th = null; }
+                    if (th == null) continue;
+                    var path = f.FullPath;
+                    try
+                    {
+                        BeginInvoke(new Action(delegate
+                        {
+                            if (AppConfig.ViewMode != "thumb") return;
+                            foreach (ListViewItem it in List.Items)
+                            {
+                                var fi = it.Tag as FileItem;
+                                if (fi == null || !string.Equals(fi.FullPath, path, StringComparison.OrdinalIgnoreCase)) continue;
+                                var bmp = new Bitmap(64, 64, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                                using (var g = Graphics.FromImage(bmp))
+                                {
+                                    g.Clear(Color.Transparent);
+                                    g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+                                    double sc = Math.Min(64.0 / th.Width, 64.0 / th.Height);
+                                    int w = Math.Max(1, (int)(th.Width * sc)), h = Math.Max(1, (int)(th.Height * sc));
+                                    g.DrawImage(th, (64 - w) / 2, (64 - h) / 2, w, h);
+                                }
+                                IconCache.Large.Images.Add(bmp);
+                                it.ImageIndex = IconCache.Large.Images.Count - 1;
+                                break;
+                            }
+                        }));
+                    }
+                    catch { return; }
+                }
+            });
+        }
+
+        public void SetGroupMode(string mode)
+        {
+            AppConfig.GroupMode = mode;
+            UpdateViewChecks();
+            var selected = GetSelectedPaths();
+            var focused = List.FocusedItem == null ? null : ((FileItem)List.FocusedItem.Tag).FullPath;
+            ApplyItems(_items, selected, focused);
+        }
+
+        void AdjustColumns()
+        {
+            if (List.View != View.Details || List.Columns.Count < 4) return;
+            int w = List.ClientSize.Width - SystemInformation.VerticalScrollBarWidth;
+            if (w < 160) return;
+            bool showDate = ColVisible(0), showType = ColVisible(1), showSize = ColVisible(2);
+            int dateW = !showDate ? 0 : (_colDate > 0 ? _colDate : Math.Max(104, (int)(w * 0.30)));
+            int typeW = !showType ? 0 : (_colType > 0 ? _colType : Math.Max(56, (int)(w * 0.16)));
+            int sizeW = !showSize ? 0 : (_colSize > 0 ? _colSize : Math.Max(52, (int)(w * 0.12)));
+            int used = dateW + typeW + sizeW;
+            if (used > w - 110)
+            {
+                double k = Math.Max(0.45, (w - 110) / (double)used);
+                if (showDate) dateW = Math.Max(72, (int)(dateW * k));
+                if (showType) typeW = Math.Max(44, (int)(typeW * k));
+                if (showSize) sizeW = Math.Max(42, (int)(sizeW * k));
+            }
+            int nameW = Math.Max(96, w - dateW - typeW - sizeW - 6);
+            _adjustingCols = true;
+            _progDate = dateW; _progType = typeW; _progSize = sizeW;
+            try
+            {
+                List.Columns[0].Width = nameW;
+                List.Columns[1].Width = dateW;
+                List.Columns[2].Width = typeW;
+                List.Columns[3].Width = sizeW;
+            }
+            finally
+            {
+                // ColumnWidthChanged 可能在本方法返回后才派发，延后清除标记，避免把自动布局当成用户拖动记下来
+                try
+                {
+                    if (IsHandleCreated) BeginInvoke(new Action(delegate { _adjustingCols = false; }));
+                    else _adjustingCols = false;
+                }
+                catch { _adjustingCols = false; }
+            }
+        }
+
+        int _colDate, _colType, _colSize;
+        // 列显隐：0=修改日期 1=类型 2=大小（名称列始终显示），按窗格独立
+        public bool ColVisible(int index)
+        {
+            string s = _colVisible;
+            if (string.IsNullOrEmpty(s) || s.Length < 3) return true;
+            return s[index] == '1';
+        }
+
+        void SetColVisible(int index, bool visible)
+        {
+            var chars = (string.IsNullOrEmpty(_colVisible) || _colVisible.Length < 3) ? "111".ToCharArray() : _colVisible.ToCharArray();
+            chars[index] = visible ? '1' : '0';
+            _colVisible = new string(chars);
+            AdjustColumns();
+            if (ColumnVisibilityChanged != null) ColumnVisibilityChanged(this);
+        }
+
+        void ShowColumnMenu(Point pos)
+        {
+            var menu = new ContextMenuStrip();
+            menu.ShowImageMargin = true;
+            menu.Font = new Font("Microsoft YaHei UI", 9f);
+            var nameItem = new ToolStripMenuItem("名称") { Checked = true, Enabled = false };
+            menu.Items.Add(nameItem);
+            string[] labels = { "修改日期", "类型", "大小" };
+            for (int i = 0; i < labels.Length; i++)
+            {
+                int idx = i;
+                var mi = new ToolStripMenuItem(labels[i]) { CheckOnClick = true, Checked = ColVisible(i) };
+                mi.Click += delegate { SetColVisible(idx, mi.Checked); };
+                menu.Items.Add(mi);
+            }
+            menu.Items.Add(new ToolStripSeparator());
+            var reset = new ToolStripMenuItem("恢复默认列");
+            reset.Click += delegate
+            {
+                _colVisible = "111";
+                _colDate = _colType = _colSize = 0;
+                _colWidthsApplied = false;
+                AdjustColumns();
+                if (ColumnVisibilityChanged != null) ColumnVisibilityChanged(this);
+            };
+            menu.Items.Add(reset);
+            Theme.Apply(menu);
+            menu.Show(List, pos);
+        }
+        int _progDate = -1, _progType = -1, _progSize = -1;
+        bool _adjustingCols;
+        bool _colWidthsApplied;
+
+        void OnColumnWidthChanged(object sender, ColumnWidthChangedEventArgs e)
+        {
+            if (_adjustingCols || e.ColumnIndex < 1 || List.Columns.Count < 4) return;
+            if (List.ClientSize.Width < 240) return;
+            int d = List.Columns[1].Width, t = List.Columns[2].Width, z = List.Columns[3].Width;
+            // 与程序自己刚设过的值一致，说明是自动布局而非用户拖动
+            if (d == _progDate && t == _progType && z == _progSize) return;
+            _colDate = d; _colType = t; _colSize = z;
+        }
+
+        public int SortColumn
+        {
+            get { return _sortColumn; }
+            set { if (value >= 0 && value < 4) _sortColumn = value; }
+        }
+
+        public bool SortAsc
+        {
+            get { return _sortDir != 2; }
+            set { _sortDir = value ? 1 : 2; }
+        }
+
+        // 排序状态字符串："列,状态"（状态 0=原序 1=正序 2=倒序）
+        public string SortState
+        {
+            get { return _sortColumn + "," + _sortDir; }
+            set
+            {
+                if (string.IsNullOrEmpty(value)) return;
+                var p = value.Split(',');
+                int c, d;
+                if (p.Length == 2 && int.TryParse(p[0], out c) && int.TryParse(p[1], out d) && c >= 0 && c < 4 && d >= 0 && d <= 2)
+                {
+                    _sortColumn = c;
+                    _sortDir = d;
+                }
+            }
+        }
+
+        // 本窗格的列显隐
+        public string ColumnVisibleState
+        {
+            get { return _colVisible; }
+            set
+            {
+                if (string.IsNullOrEmpty(value) || value.Length < 3) return;
+                _colVisible = value;
+                AdjustColumns();
+            }
+        }
+
+        public string ColumnWidths
+        {
+            get
+            {
+                if (List.Columns.Count < 4) return "";
+                return List.Columns[0].Width + "," + List.Columns[1].Width + "," + List.Columns[2].Width + "," + List.Columns[3].Width;
+            }
+        }
+
+        public void ApplyColumnWidths(string csv)
+        {
+            if (string.IsNullOrEmpty(csv) || List.Columns.Count < 4) return;
+            if (_colWidthsApplied) return;
+            _colWidthsApplied = true;
+            var parts = csv.Split(',');
+            int v;
+            if (parts.Length >= 4 && int.TryParse(parts[1], out v) && v > 30) _colDate = v;
+            if (parts.Length >= 4 && int.TryParse(parts[2], out v) && v > 30) _colType = v;
+            if (parts.Length >= 4 && int.TryParse(parts[3], out v) && v > 30) _colSize = v;
+            AdjustColumns();
+        }
+
+        public void ApplySortArrow()
+        {
+            try { HeaderSort.SetArrow(List, _sortDir == 0 ? -1 : _sortColumn, _sortDir == 1); } catch { }
+        }
+
+        // ------------------------------------------------------------ selection & status
+        public List<FileItem> GetSelectedItems()
+        {
+            var list = new List<FileItem>();
+            foreach (ListViewItem it in List.SelectedItems)
+            {
+                var f = it.Tag as FileItem;
+                if (f != null) list.Add(f);
+            }
+            return list;
+        }
+
+        public List<string> GetSelectedPaths()
+        {
+            var list = new List<string>();
+            foreach (ListViewItem it in List.SelectedItems)
+            {
+                var f = it.Tag as FileItem;
+                if (f != null) list.Add(f.FullPath);
+            }
+            return list;
+        }
+
+        public string FocusedPath()
+        {
+            var f = List.FocusedItem == null ? null : List.FocusedItem.Tag as FileItem;
+            return f == null ? null : f.FullPath;
+        }
+
+        void RaiseSelection()
+        {
+            RequestSelectionSizes();
+            if (SelectionInfoChanged != null) SelectionInfoChanged(this);
+        }
+
+        // ---------------------------------------------------------- 选中文件夹合计大小
+        // 选中文件夹（或磁盘）后，后台递归统计其下辖所有文件合计大小，显示在“大小”列并计入状态栏。
+        // 结果缓存 60 秒，反复点选不再重复扫盘。
+        static readonly Dictionary<string, long> _dirSizes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+        static readonly Dictionary<string, DateTime> _dirSizeStamp = new Dictionary<string, DateTime>(StringComparer.OrdinalIgnoreCase);
+        static readonly object _dirSizeLock = new object();
+        int _sizeVersion;
+
+        static bool TryCachedDirSize(string path, out long size)
+        {
+            lock (_dirSizeLock)
+            {
+                DateTime t;
+                if (_dirSizes.TryGetValue(path, out size) && _dirSizeStamp.TryGetValue(path, out t)
+                    && (DateTime.Now - t).TotalSeconds < 60) return true;
+                size = 0;
+                return false;
+            }
+        }
+
+        static void StoreDirSize(string path, long size)
+        {
+            lock (_dirSizeLock)
+            {
+                _dirSizes[path] = size;
+                _dirSizeStamp[path] = DateTime.Now;
+                if (_dirSizes.Count > 500) { _dirSizes.Clear(); _dirSizeStamp.Clear(); }
+            }
+        }
+
+        // 迭代式递归求和：不用 AllDirectories，避免无权限目录抛异常中断整体统计
+        public static long MeasureDirSize(string path)
+        {
+            long total = 0;
+            var stack = new Stack<string>();
+            stack.Push(path);
+            while (stack.Count > 0)
+            {
+                string dir = stack.Pop();
+                try
+                {
+                    foreach (string f in Directory.EnumerateFiles(dir))
+                    {
+                        try { total += new FileInfo(f).Length; } catch { }
+                    }
+                }
+                catch { }
+                try
+                {
+                    foreach (string d in Directory.EnumerateDirectories(dir))
+                    {
+                        try
+                        {
+                            var di = new DirectoryInfo(d);
+                            if ((di.Attributes & FileAttributes.ReparsePoint) != 0) continue; // 跳过符号链接/联接，防死循环
+                            stack.Push(d);
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+                if (total < 0) break;
+            }
+            return total;
+        }
+
+        void RequestSelectionSizes()
+        {
+            int ver = ++_sizeVersion;
+            var selected = GetSelectedItems();
+            var sel = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var f in selected) sel.Add(f.FullPath);
+
+            // 未选中的旧结果恢复为空
+            foreach (ListViewItem it in List.Items)
+            {
+                var fi = it.Tag as FileItem;
+                if (fi == null || !fi.HasComputedSize) continue;
+                if (sel.Contains(fi.FullPath)) continue;
+                fi.HasComputedSize = false;
+                it.SubItems[3].Text = "";
+            }
+            if (List.View != View.Details) return;
+
+            var pending = new List<FileItem>();
+            foreach (var f in selected)
+            {
+                if (!f.IsDir) continue;
+                if (f.FullPath == ComputerPath) continue;
+                string root = null;
+                try { root = Path.GetPathRoot(f.FullPath); } catch { }
+                bool isDrive = !string.IsNullOrEmpty(root) && string.Equals(root, f.FullPath, StringComparison.OrdinalIgnoreCase);
+                if (isDrive)
+                {
+                    // 磁盘根：直接给“已用空间”，无需扫盘
+                    try
+                    {
+                        var di = new DriveInfo(root);
+                        long used = di.TotalSize - di.TotalFreeSpace;
+                        ShowComputedSize(f, used);
+                    }
+                    catch { }
+                    continue;
+                }
+                long cached;
+                if (TryCachedDirSize(f.FullPath, out cached)) ShowComputedSize(f, cached);
+                else pending.Add(f);
+            }
+            if (pending.Count == 0) return;
+
+            var targets = pending.Select(x => x.FullPath).ToList();
+            ThreadPool.QueueUserWorkItem(delegate (object _st)
+            {
+                foreach (string p in targets)
+                {
+                    if (ver != _sizeVersion) return;
+                    long size = 0;
+                    try { size = MeasureDirSize(p); } catch { }
+                    StoreDirSize(p, size);
+                    long s = size;
+                    string path = p;
+                    try
+                    {
+                        if (IsHandleCreated)
+                            BeginInvoke(new Action(delegate
+                            {
+                                if (ver != _sizeVersion) return;
+                                foreach (ListViewItem it in List.Items)
+                                {
+                                    var fi = it.Tag as FileItem;
+                                    if (fi != null && fi.HasComputedSize == false
+                                        && string.Equals(fi.FullPath, path, StringComparison.OrdinalIgnoreCase))
+                                        ShowComputedSize(fi, s);
+                                }
+                                if (SelectionInfoChanged != null) SelectionInfoChanged(this);
+                            }));
+                    }
+                    catch { }
+                }
+            });
+        }
+
+        void ShowComputedSize(FileItem f, long size)
+        {
+            f.HasComputedSize = true;
+            f.ComputedSize = size;
+            foreach (ListViewItem it in List.Items)
+            {
+                if (!object.ReferenceEquals(it.Tag, f)) continue;
+                it.SubItems[3].Text = Fmt.Size(size);
+                it.ToolTipText = f.FullPath + "\n合计 " + Fmt.Size(size) + "（含子文件夹）";
+                break;
+            }
+        }
+
+        // 选中项合计（文件直接取大小，文件夹取缓存值；未算完时提示计算中）
+        long SelectionTotal(out bool computing)
+        {
+            computing = false;
+            long total = 0;
+            foreach (var f in GetSelectedItems())
+            {
+                if (!f.IsDir) { total += Math.Max(0, f.Size); continue; }
+                if (f.HasComputedSize) { total += f.ComputedSize; continue; }
+                long cached;
+                if (TryCachedDirSize(f.FullPath, out cached)) { total += cached; continue; }
+                string root = null;
+                try { root = Path.GetPathRoot(f.FullPath); } catch { }
+                if (!string.IsNullOrEmpty(root) && string.Equals(root, f.FullPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        var di = new DriveInfo(root);
+                        total += di.TotalSize - di.TotalFreeSpace;
+                        continue;
+                    }
+                    catch { }
+                }
+                computing = true;
+            }
+            return total;
+        }
+
+        public string SelectionSummary()
+        {
+            var items = GetSelectedItems();
+            if (items.Count == 0) return "";
+            int dirs = items.Count(f => f.IsDir);
+            bool computing;
+            long size = SelectionTotal(out computing);
+            string tail = computing ? "  ·  合计计算中…" : (size > 0 ? "  ·  合计 " + Fmt.Size(size) : "");
+            return "已选择 " + items.Count + " 项" + (dirs > 0 ? "（含 " + dirs + " 个文件夹）" : "") + tail;
+        }
+
+        // ------------------------------------------------------------ item actions
+        void OnListKeyDown(object sender, KeyEventArgs e)
+        {
+            if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; OpenSelected(); }
+            else if (e.KeyCode == Keys.Back) { e.SuppressKeyPress = true; GoUp(); }
+            else if (e.KeyCode == Keys.F2) { e.SuppressKeyPress = true; BeginRename(); }
+            else if (e.KeyCode == Keys.Delete) { e.SuppressKeyPress = true; DeleteSelected(e.Shift); }
+            else if (e.KeyCode == Keys.F5) { e.SuppressKeyPress = true; Refresh2(); }
+            else if (e.KeyCode == Keys.Apps) { ShowContextMenu(new Point(20, 20)); }
+            else if (e.KeyCode == Keys.F4 || (e.Control && e.KeyCode == Keys.L)) { e.SuppressKeyPress = true; FocusAddress(); }
+            else if (e.Control && e.Shift && e.KeyCode == Keys.N) { e.SuppressKeyPress = true; CreateFolder(); }
+            else if (e.Alt && e.KeyCode == Keys.Left) { e.SuppressKeyPress = true; GoBack(); }
+            else if (e.Alt && e.KeyCode == Keys.Right) { e.SuppressKeyPress = true; GoForward(); }
+            else if (e.Control && e.KeyCode == Keys.A) { e.SuppressKeyPress = true; foreach (ListViewItem it in List.Items) it.Selected = true; }
+        }
+
+        // 地址栏：选中全部并聚焦，可直接输入路径（带系统级自动补全）
+        public void FocusAddress()
+        {
+            _cbPath.Focus();
+            _cbPath.SelectAll();
+        }
+
+        // Ctrl + 滚轮切换视图（资源管理器同款）
+        void OnListMouseWheel(object sender, MouseEventArgs e)
+        {
+            if ((Control.ModifierKeys & Keys.Control) != Keys.Control || e.Delta == 0) return;
+            string[] order = { "details", "list", "tile", "large", "thumb" };
+            int i = Array.IndexOf(order, ViewModeOfList());
+            if (i < 0) i = 0;
+            i = e.Delta > 0 ? Math.Max(0, i - 1) : Math.Min(order.Length - 1, i + 1);
+            SetViewMode(order[i]);
+        }
+
+        string ViewModeOfList()
+        {
+            switch (List.View)
+            {
+                case View.LargeIcon: return List.LargeImageList != null && List.LargeImageList.ImageSize.Width >= 96 ? "thumb" : "large";
+                case View.List: return "list";
+                case View.Tile: return "tile";
+                case View.SmallIcon: return "list";
+                default: return "details";
+            }
+        }
+
+        public void OpenSelected()
+        {
+            var items = GetSelectedItems();
+            if (items.Count == 0) return;
+            if (ShellNamespace.IsShellPath(_path))
+            {
+                foreach (var f in items)
+                {
+                    string p = f.FullPath ?? "";
+                    // 控制面板小程序 / 网络位置 / 回收站项：执行命名空间里的默认动词（打开或还原）
+                    if (ShellNamespace.OpenItem(_path, p, f.Name)) continue;
+                    if (!string.IsNullOrEmpty(p) && f.IsDir && Directory.Exists(p)) Navigate(p);
+                    else if (!string.IsNullOrEmpty(p) && (File.Exists(p) || Directory.Exists(p))) Shell.Open(p);
+                    else if (!string.IsNullOrEmpty(p)) OpenViaExplorer(p);
+                }
+                return;
+            }
+            if (items.Count == 1)
+            {
+                var f = items[0];
+                if (f.IsDir) Navigate(f.FullPath);
+                else if (f.TypeName == "快捷方式")
+                {
+                    try
+                    {
+                        string target = ResolveShortcut(f.FullPath);
+                        if (!string.IsNullOrEmpty(target) && Directory.Exists(target)) Navigate(target);
+                        else Shell.Open(f.FullPath);
+                    }
+                    catch { Shell.Open(f.FullPath); }
+                }
+                else Shell.Open(f.FullPath);
+                return;
+            }
+            foreach (var f in items) Shell.Open(f.FullPath);
+        }
+
+        static string ResolveShortcut(string lnk)
+        {
+            try
+            {
+                Type t = Type.GetTypeFromProgID("WScript.Shell");
+                object shell = Activator.CreateInstance(t);
+                object sc = t.InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { lnk });
+                string target = (string)sc.GetType().InvokeMember("TargetPath", System.Reflection.BindingFlags.GetProperty, null, sc, null);
+                return target;
+            }
+            catch { return null; }
+        }
+
+        public void BeginRename()
+        {
+            if (ShellNamespace.IsShellPath(_path)) { Msg.Info("此位置仅支持浏览与打开，不能重命名。"); return; }
+            if (List.SelectedItems.Count != 1) return;
+            List.LabelEdit = true;
+            List.SelectedItems[0].BeginEdit();
+        }
+
+        void OnAfterLabelEdit(object sender, LabelEditEventArgs e)
+        {
+            if (e.Label == null) return;
+            var item = List.Items[e.Item];
+            var f = item.Tag as FileItem;
+            if (f == null) return;
+            string newName = e.Label.Trim();
+            if (newName.Length == 0 || newName == f.Name) { e.CancelEdit = true; return; }
+            if (newName.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
+            {
+                e.CancelEdit = true;
+                Msg.Warn("文件名包含无效字符。");
+                return;
+            }
+            try
+            {
+                string target = Path.Combine(Path.GetDirectoryName(f.FullPath), newName);
+                if (File.Exists(target) || Directory.Exists(target))
+                {
+                    e.CancelEdit = true;
+                    Msg.Warn("已存在同名文件或文件夹。");
+                    return;
+                }
+                if (f.IsDir) Directory.Move(f.FullPath, target);
+                else File.Move(f.FullPath, target);
+                Log.Info("重命名: " + f.FullPath + " -> " + target);
+                BeginInvoke(new Action(delegate { Refresh2(); SelectPath(target); }));
+            }
+            catch (Exception ex)
+            {
+                e.CancelEdit = true;
+                Msg.Error("重命名失败：" + ex.Message);
+            }
+        }
+
+        public void CreateFolder()
+        {
+            if (_path == ComputerPath) return;
+            if (ShellNamespace.IsShellPath(_path)) { Msg.Info("此位置仅支持浏览与打开，不能新建文件夹。"); return; }
+            try
+            {
+                string target = FsUtil.UniquePath(_path, "新建文件夹", true);
+                Directory.CreateDirectory(target);
+                Refresh2();
+                SelectPath(target);
+                foreach (ListViewItem it in List.SelectedItems) { List.LabelEdit = true; it.BeginEdit(); }
+            }
+            catch (Exception ex) { Msg.Error("新建文件夹失败：" + ex.Message); }
+        }
+
+        public void CreateFile()
+        {
+            if (_path == ComputerPath) return;
+            string name = Dialogs.Input(this, "新建文件", "输入文件名（可带扩展名）：", "新建文本文档.txt");
+            if (string.IsNullOrWhiteSpace(name)) return;
+            try
+            {
+                string target = Path.Combine(_path, FsUtil.SafeFileName(name));
+                if (File.Exists(target) || Directory.Exists(target)) { Msg.Warn("已存在同名文件。"); return; }
+                File.WriteAllText(target, "");
+                Refresh2();
+                SelectPath(target);
+            }
+            catch (Exception ex) { Msg.Error("新建文件失败：" + ex.Message); }
+        }
+
+        public void CopySelected(bool cut)
+        {
+            if (ShellNamespace.IsShellPath(_path)) { Msg.Info("此位置仅支持浏览与打开，不能复制。"); return; }
+            var paths = GetSelectedPaths();
+            if (paths.Count == 0) return;
+            ClipboardFiles.Paths = paths;
+            ClipboardFiles.Cut = cut;
+            if (StatusMessage != null) StatusMessage((cut ? "已剪切 " : "已复制 ") + paths.Count + " 项");
+        }
+
+        public void Paste()
+        {
+            if (!ClipboardFiles.HasFiles || _path == ComputerPath) return;
+            if (ShellNamespace.IsShellPath(_path)) { Msg.Info("此位置仅支持浏览与打开，不能粘贴。"); return; }
+            var sources = new List<string>(ClipboardFiles.Paths);
+            bool move = ClipboardFiles.Cut;
+            FileOps.Transfer(this, sources.ToArray(), _path, move);
+            if (move) { ClipboardFiles.Paths.Clear(); ClipboardFiles.Cut = false; }
+            Refresh2();
+        }
+
+        public void DeleteSelected(bool permanent)
+        {
+            if (ShellNamespace.IsShellPath(_path)) { Msg.Info("回收站里请右键用系统菜单删除/清空。"); return; }
+            var items = GetSelectedItems();
+            if (items.Count == 0) return;
+            string what = items.Count == 1 ? "“" + items[0].Name + "”" : items.Count + " 个项目";
+            if (AppConfig.ConfirmDelete)
+            {
+                string text = permanent ? "要永久删除 " + what + " 吗？\n\n此操作无法撤销。" : "要将 " + what + " 移到回收站吗？";
+                if (!Msg.YesNo(text)) return;
+            }
+            var paths = items.Select(x => x.FullPath).ToArray();
+            try
+            {
+                if (permanent) FsUtil.DeletePermanent(paths);
+                else
+                {
+                    if (!Native.Recycle(paths))
+                    {
+                        if (Msg.YesNo("无法移到回收站（可能是网络位置或权限限制）。\n是否永久删除？"))
+                            FsUtil.DeletePermanent(paths);
+                    }
+                }
+                Refresh2();
+            }
+            catch (Exception ex) { Msg.Error("删除失败：" + ex.Message); }
+        }
+
+        public void ShowPropertiesSelected()
+        {
+            var items = GetSelectedItems();
+            if (items.Count == 0) return;
+            Shell.ShowProperties(items[0].FullPath);
+        }
+
+        // ------------------------------------------------------------ drag/drop
+        void OnItemDrag(object sender, ItemDragEventArgs e)
+        {
+            var paths = GetSelectedPaths();
+            if (paths.Count == 0) return;
+            var data = new DataObject(DataFormats.FileDrop, paths.ToArray());
+            var effect = e.Button == MouseButtons.Right ? DragDropEffects.Copy | DragDropEffects.Move : DragDropEffects.Copy | DragDropEffects.Move;
+            DoDragDrop(data, effect);
+        }
+
+        void OnDragEnter(object sender, DragEventArgs e)
+        {
+            if (e.Data.GetDataPresent(DataFormats.FileDrop))
+            {
+                e.Effect = (Control.ModifierKeys & Keys.Control) == Keys.Control ? DragDropEffects.Copy : DragDropEffects.Move;
+            }
+            else e.Effect = DragDropEffects.None;
+        }
+
+        void OnDragDrop(object sender, DragEventArgs e)
+        {
+            if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+            string[] files = (string[])e.Data.GetData(DataFormats.FileDrop);
+            if (files == null || files.Length == 0) return;
+            Point pt = List.PointToClient(new Point(e.X, e.Y));
+            ListViewItem target = List.GetItemAt(pt.X, pt.Y);
+            string dest = _path;
+            if (target != null)
+            {
+                var fi = target.Tag as FileItem;
+                if (fi != null && fi.IsDir) dest = fi.FullPath;
+            }
+            if (dest == ComputerPath) return;
+            bool move = e.Effect == DragDropEffects.Move;
+            var sources = files.Where(x => !string.Equals(Path.GetDirectoryName(x.TrimEnd('\\')), dest, StringComparison.OrdinalIgnoreCase)).ToArray();
+            if (sources.Length == 0) return;
+            FileOps.Transfer(this, sources, dest, move);
+            Refresh2();
+        }
+
+        // ------------------------------------------------------------ context menu
+        void OnListMouseUp(object sender, MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Right)
+            {
+                // 右键表头：选择显示哪些列
+                if (List.View == View.Details && e.Y < 26)
+                {
+                    ShowColumnMenu(new Point(e.X, e.Y));
+                    return;
+                }
+                var item = List.GetItemAt(e.X, e.Y);
+                if (item != null && !item.Selected)
+                {
+                    List.SelectedItems.Clear();
+                    item.Selected = true;
+                    item.Focused = true;
+                }
+                ShowContextMenu(new Point(e.X, e.Y));
+            }
+        }
+
+        void ShowContextMenu(Point pos)
+        {
+            var items = GetSelectedItems();
+            var menu = new ContextMenuStrip();
+            menu.ShowImageMargin = false;
+            menu.Font = new Font("Microsoft YaHei UI", 9f);
+
+            if (items.Count == 0)
+            {
+                AddMenuItem(menu, "刷新", delegate { Refresh2(); });
+                AddMenuItem(menu, "粘贴", delegate { Paste(); }, ClipboardFiles.HasFiles);
+                menu.Items.Add(new ToolStripSeparator());
+                AddMenuItem(menu, "新建文件夹", delegate { CreateFolder(); });
+                AddMenuItem(menu, "新建文件", delegate { CreateFile(); });
+                menu.Items.Add(new ToolStripSeparator());
+                AddMenuItem(menu, "在此打开终端 (CMD)", delegate { OpenTerminal(_path); });
+                AddMenuItem(menu, "在此打开 PowerShell", delegate { Shell.OpenPowerShell(_path); });
+                AddMenuItem(menu, "打开回收站", delegate { Shell.OpenRecycleBin(); });
+                AddMenuItem(menu, "选择列...", delegate { ShowColumnMenu(new Point(20, 26)); });
+                AddMenuItem(menu, "属性", delegate { Shell.NativeProperties(FindForm(), _path); });
+            }
+            else
+            {
+                AddMenuItem(menu, "打开", delegate { OpenSelected(); }, true, true);
+                AddMenuItem(menu, "打开方式...", delegate { foreach (var f in items) Shell.OpenWith(f.FullPath); });
+                AddMenuItem(menu, "用记事本打开", delegate { Shell.Notepad(items[0].FullPath); }, items.Count == 1 && !items[0].IsDir);
+                AddMenuItem(menu, "预览", delegate { if (PreviewRequested != null) PreviewRequested(items[0].FullPath); }, items.Count == 1);
+                if (items.Count == 1 && items[0].IsDir)
+                {
+                    AddMenuItem(menu, "在此打开 CMD", delegate { Shell.OpenCmd(items[0].FullPath); });
+                    AddMenuItem(menu, "在此打开 PowerShell", delegate { Shell.OpenPowerShell(items[0].FullPath); });
+                }
+                menu.Items.Add(new ToolStripSeparator());
+                AddMenuItem(menu, "剪切", delegate { CopySelected(true); }, true, false, "Ctrl+X");
+                AddMenuItem(menu, "复制", delegate { CopySelected(false); }, true, false, "Ctrl+C");
+                AddMenuItem(menu, "粘贴", delegate { Paste(); }, ClipboardFiles.HasFiles, false, "Ctrl+V");
+                menu.Items.Add(new ToolStripSeparator());
+                AddMenuItem(menu, "删除", delegate { DeleteSelected(false); }, true, false, "Delete");
+                AddMenuItem(menu, "永久删除", delegate { DeleteSelected(true); }, true, false, "Shift+Delete");
+                AddMenuItem(menu, "重命名", delegate { BeginRename(); }, items.Count == 1, false, "F2");
+                menu.Items.Add(new ToolStripSeparator());
+
+                var newMenu = new ToolStripMenuItem("新建");
+                newMenu.DropDownItems.Add("文件夹", null, delegate { CreateFolder(); });
+                newMenu.DropDownItems.Add("文件", null, delegate { CreateFile(); });
+                menu.Items.Add(newMenu);
+
+                AddMenuItem(menu, "压缩为 ZIP...", delegate { Dialogs.Compress(this, items.Select(x => x.FullPath).ToArray()); });
+                bool canExtract = items.Count == 1 && IsArchive(items[0].FullPath);
+                AddMenuItem(menu, "解压到...", delegate { Dialogs.Extract(this, items[0].FullPath); }, canExtract);
+                menu.Items.Add(new ToolStripSeparator());
+
+                AddMenuItem(menu, "文件校验 (MD5/SHA)", delegate { Dialogs.HashFiles(this, items.Select(x => x.FullPath).ToArray()); });
+                AddMenuItem(menu, "对比选中文件", delegate
+                {
+                    var paths = items.Select(x => x.FullPath).ToList();
+                    if (CompareRequested != null) CompareRequested(paths);
+                }, items.Count >= 2);
+                AddMenuItem(menu, "AI 分析选中内容", delegate
+                {
+                    var paths = items.Select(x => x.FullPath).ToList();
+                    if (AiRequested != null) AiRequested(paths);
+                }, items.Any(x => !x.IsDir));
+                menu.Items.Add(new ToolStripSeparator());
+
+                var sendTo = new ToolStripMenuItem("发送到");
+                sendTo.DropDownItems.Add("另一窗格", null, delegate
+                {
+                    var other = FindOtherPane();
+                    if (other != null && other.CurrentPath != ComputerPath)
+                    {
+                        FileOps.Transfer(this, items.Select(x => x.FullPath).ToArray(), other.CurrentPath, false);
+                        other.Refresh2();
+                    }
+                });
+                foreach (string fav in AppConfig.Favorites)
+                    sendTo.DropDownItems.Add(fav, null, delegate { FileOps.Transfer(this, items.Select(x => x.FullPath).ToArray(), fav, false); });
+                menu.Items.Add(sendTo);
+
+                AddMenuItem(menu, "复制路径", delegate { Shell.CopyText(string.Join("\r\n", items.Select(x => x.FullPath))); });
+                AddMenuItem(menu, "复制文件名", delegate { Shell.CopyText(string.Join("\r\n", items.Select(x => x.Name))); });
+                menu.Items.Add(new ToolStripSeparator());
+                AddMenuItem(menu, "复制到文件夹...", delegate { CopyToFolder(false); });
+                AddMenuItem(menu, "移动到文件夹...", delegate { CopyToFolder(true); });
+                AddMenuItem(menu, "解除文件占用...", delegate { UnlockSelected(); }, items.Any(x => !x.IsDir));
+                menu.Items.Add(new ToolStripSeparator());
+                var locate = new ToolStripMenuItem("打开所在的位置");
+                locate.DropDownItems.Add("在此窗格中定位", null, delegate { RevealSelected(); });
+                locate.DropDownItems.Add("在资源管理器中显示", null, delegate { Shell.RevealInExplorer(items[0].FullPath); });
+                menu.Items.Add(locate);
+                AddMenuItem(menu, "属性", delegate { Shell.NativeProperties(FindForm(), items[0].FullPath); }, true, false, "Alt+Enter");
+            }
+            Theme.Apply(menu);
+            menu.Show(List, pos);
+        }
+
+        // shell 命名空间条目（CLSID 路径）交给资源管理器打开
+        static void OpenViaExplorer(string path)
+        {
+            try
+            {
+                bool raw = path.StartsWith("::{", StringComparison.Ordinal) || path.StartsWith("shell:", StringComparison.OrdinalIgnoreCase);
+                System.Diagnostics.Process.Start("explorer.exe", raw ? path : "\"" + path + "\"");
+            }
+            catch (Exception ex) { Msg.Error("无法打开：" + ex.Message); }
+        }
+
+        // 打开选中项所在的位置（文件 → 父目录并选中该文件；文件夹 → 父目录并选中该文件夹）
+        public void RevealSelected()
+        {
+            var items = GetSelectedItems();
+            if (items.Count == 0) return;
+            string target = items[0].FullPath;
+            string dir = Path.GetDirectoryName(target.TrimEnd('\\'));
+            if (string.IsNullOrEmpty(dir)) return;
+            Navigate(dir);
+            SelectPath(target);
+        }
+
+        // 复制/移动到指定文件夹（文件管理器经典操作）
+        void CopyToFolder(bool move)
+        {
+            var items = GetSelectedItems();
+            if (items.Count == 0) return;
+            using (var dlg = new FolderBrowserDialog())
+            {
+                dlg.Description = move ? "移动到哪个文件夹？" : "复制到哪个文件夹？";
+                dlg.ShowNewFolderButton = true;
+                var other = FindOtherPane();
+                if (other != null && Directory.Exists(other.CurrentPath)) dlg.SelectedPath = other.CurrentPath;
+                else if (Directory.Exists(_path)) dlg.SelectedPath = _path;
+                if (dlg.ShowDialog(FindForm()) != DialogResult.OK) return;
+                string dest = dlg.SelectedPath;
+                if (string.IsNullOrEmpty(dest)) return;
+                FileOps.Transfer(FindForm(), items.Select(x => x.FullPath).ToArray(), dest, move);
+                Refresh2();
+            }
+        }
+
+        // 查看/解除占用
+        void UnlockSelected()
+        {
+            var items = GetSelectedItems().Where(x => !x.IsDir).Select(x => x.FullPath).ToArray();
+            if (items.Length == 0) { Msg.Info("请先选中文件。"); return; }
+            using (var dlg = new FileLockDialog(items)) dlg.ShowDialog(FindForm());
+            Refresh2();
+        }
+
+        FilePane FindOtherPane()
+        {
+            var form = FindForm() as MainForm;
+            if (form == null) return null;
+            return _isLeft ? form.RightPane : form.LeftPane;
+        }
+
+        static void AddMenuItem(ContextMenuStrip menu, string text, EventHandler handler)
+        {
+            AddMenuItem(menu, text, handler, true);
+        }
+
+        static void AddMenuItem(ContextMenuStrip menu, string text, EventHandler handler, bool enabled)
+        {
+            AddMenuItem(menu, text, handler, enabled, false, null);
+        }
+
+        static void AddMenuItem(ContextMenuStrip menu, string text, EventHandler handler, bool enabled, bool bold)
+        {
+            AddMenuItem(menu, text, handler, enabled, bold, null);
+        }
+
+        static void AddMenuItem(ContextMenuStrip menu, string text, EventHandler handler, bool enabled, bool bold, string shortcut)
+        {
+            var mi = new ToolStripMenuItem(text);
+            mi.Enabled = enabled;
+            if (handler != null) mi.Click += handler;
+            if (bold) mi.Font = new Font(mi.Font, FontStyle.Bold);
+            if (!string.IsNullOrEmpty(shortcut)) mi.ShortcutKeyDisplayString = shortcut;
+            menu.Items.Add(mi);
+        }
+
+        public static bool IsArchive(string path)
+        {
+            string ext = Path.GetExtension(path).ToLowerInvariant();
+            return ext == ".zip" || ext == ".7z" || ext == ".rar" || ext == ".tar" || ext == ".gz" || ext == ".bz2" || ext == ".xz" || ext == ".iso";
+        }
+
+        public static void OpenTerminal(string path)
+        {
+            try { ProcessStartInfoHelper.Start("cmd.exe", "/k cd /d \"" + path + "\"", path); }
+            catch (Exception ex) { Msg.Error("无法打开终端：" + ex.Message); }
+        }
+    }
+
+    public class DriveEntry
+    {
+        public string Text;
+        public string Root;
+        public override string ToString() { return Text; }
+    }
+
+    public static class ProcessStartInfoHelper
+    {
+        public static void Start(string file, string args, string workDir)
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo(file, args);
+            psi.UseShellExecute = true;
+            if (!string.IsNullOrEmpty(workDir)) psi.WorkingDirectory = workDir;
+            System.Diagnostics.Process.Start(psi);
+        }
+    }
+}

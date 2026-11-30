@@ -1,0 +1,869 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace AfmEst
+{
+    public class ChatMessage
+    {
+        public string Role;
+        public string Content;
+        public ChatMessage(string role, string content) { Role = role; Content = content; }
+    }
+
+    public class AiModelInfo
+    {
+        public string Id;
+        public long Size;
+        public string Modified;
+        public override string ToString() { return Id; }
+    }
+
+    public static class AiClient
+    {
+        public static string ChatUrl(string baseUrl)
+        {
+            string b = (baseUrl ?? "").Trim().TrimEnd('/');
+            if (b.Length == 0) b = "http://127.0.0.1:11434/v1";
+            if (b.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase)) return b;
+            if (b.EndsWith("/v1", StringComparison.OrdinalIgnoreCase)) return b + "/chat/completions";
+            if (b.IndexOf("/v1/", StringComparison.OrdinalIgnoreCase) >= 0) return b;
+            return b + "/v1/chat/completions";
+        }
+
+        public static string ModelsUrl(string baseUrl)
+        {
+            string c = ChatUrl(baseUrl);
+            return c.Substring(0, c.Length - "/chat/completions".Length) + "/models";
+        }
+
+        public static string RootUrl(string baseUrl)
+        {
+            string b = (baseUrl ?? "").Trim().TrimEnd('/');
+            if (b.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
+                b = b.Substring(0, b.Length - "/chat/completions".Length);
+            if (b.EndsWith("/v1", StringComparison.OrdinalIgnoreCase))
+                b = b.Substring(0, b.Length - 3);
+            return b.TrimEnd('/');
+        }
+
+        static HttpWebRequest Create(string url, AiConfig cfg)
+        {
+            var req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "GET";
+            req.ContentType = "application/json";
+            req.Accept = "application/json";
+            req.Timeout = Math.Max(5, cfg.TimeoutSec) * 1000;
+            req.ReadWriteTimeout = Math.Max(5, cfg.TimeoutSec) * 1000;
+            req.KeepAlive = false;
+            req.Proxy = null;
+            if (!string.IsNullOrWhiteSpace(cfg.ApiKey))
+                req.Headers["Authorization"] = "Bearer " + cfg.ApiKey.Trim();
+            return req;
+        }
+
+        public static List<AiModelInfo> ListModels(AiConfig cfg)
+        {
+            var list = new List<AiModelInfo>();
+            string url = ModelsUrl(cfg.BaseUrl);
+            try
+            {
+                var req = Create(url, cfg);
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var reader = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    string body = reader.ReadToEnd();
+                    var root = Json.Obj(Json.Parse(body));
+                    foreach (var o in Json.Arr(Get(root, "data")))
+                    {
+                        var d = Json.Obj(o);
+                        list.Add(new AiModelInfo { Id = Json.Get(d, "id", ""), Size = Json.Int(Get(d, "size"), 0) });
+                    }
+                    if (list.Count == 0)
+                    {
+                        foreach (var o in Json.Arr(Get(root, "models")))
+                        {
+                            var d = Json.Obj(o);
+                            string id = Json.Get(d, "name", Json.Get(d, "model", ""));
+                            if (!string.IsNullOrEmpty(id)) list.Add(new AiModelInfo { Id = id });
+                        }
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                throw new Exception("获取模型列表失败：" + ex.Message + "\n请求地址：" + url);
+            }
+            return list;
+        }
+
+        static object Get(Dictionary<string, object> d, string k)
+        {
+            object v;
+            return d != null && d.TryGetValue(k, out v) ? v : null;
+        }
+
+        public static string Chat(AiConfig cfg, List<ChatMessage> messages, Action<string> onDelta, CancellationToken token)
+        {
+            string url = ChatUrl(cfg.BaseUrl);
+            var body = new Dictionary<string, object>();
+            body["model"] = cfg.Model;
+            var arr = new List<object>();
+            foreach (var m in messages) arr.Add(new Dictionary<string, object> { { "role", m.Role }, { "content", m.Content } });
+            body["messages"] = arr;
+            body["temperature"] = cfg.Temperature;
+            body["max_tokens"] = cfg.MaxTokens;
+            body["stream"] = cfg.Stream;
+            string json = Json.Serialize(body);
+            byte[] data = Encoding.UTF8.GetBytes(json);
+
+            var req = Create(url, cfg);
+            req.Method = "POST";
+            req.ContentLength = data.Length;
+            var full = new StringBuilder();
+
+            using (var reg = token.Register(delegate { try { req.Abort(); } catch { } }))
+            {
+                try
+                {
+                    using (var stream = req.GetRequestStream()) stream.Write(data, 0, data.Length);
+                    using (var resp = (HttpWebResponse)req.GetResponse())
+                    using (var reader = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        if (cfg.Stream)
+                        {
+                            string line;
+                            while ((line = reader.ReadLine()) != null)
+                            {
+                                if (token.IsCancellationRequested) break;
+                                if (line.Length == 0) continue;
+                                if (!line.StartsWith("data:", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    // some servers return plain JSON lines
+                                    if (line.TrimStart().StartsWith("{")) line = "data: " + line;
+                                    else continue;
+                                }
+                                string payload = line.Substring(5).Trim();
+                                if (payload == "[DONE]") break;
+                                string delta = ExtractDelta(payload);
+                                if (!string.IsNullOrEmpty(delta))
+                                {
+                                    full.Append(delta);
+                                    if (onDelta != null) onDelta(delta);
+                                }
+                            }
+                        }
+                        else
+                        {
+                            string content = reader.ReadToEnd();
+                            string text = ExtractMessage(content);
+                            if (string.IsNullOrEmpty(text)) text = content;
+                            full.Append(text);
+                            if (onDelta != null) onDelta(text);
+                        }
+                    }
+                }
+                catch (WebException wex)
+                {
+                    string detail = "";
+                    try
+                    {
+                        if (wex.Response != null)
+                            using (var sr = new StreamReader(wex.Response.GetResponseStream()))
+                                detail = sr.ReadToEnd();
+                    }
+                    catch { }
+                    if (token.IsCancellationRequested) throw new OperationCanceledException();
+                    string msg = "请求失败：" + wex.Message;
+                    if (!string.IsNullOrEmpty(detail)) msg += "\n" + Trim(detail, 500);
+                    throw new Exception(msg);
+                }
+            }
+            return full.ToString();
+        }
+
+        static string Trim(string s, int n)
+        {
+            if (s == null) return "";
+            return s.Length <= n ? s : s.Substring(0, n) + "...";
+        }
+
+        static string ExtractDelta(string payload)
+        {
+            try
+            {
+                var o = Json.Obj(Json.Parse(payload));
+                var choices = Json.Arr(Get(o, "choices"));
+                if (choices.Count == 0) return "";
+                var c0 = Json.Obj(choices[0]);
+                var delta = Json.Obj(Get(c0, "delta"));
+                string text = Json.Get(delta, "content", null);
+                if (text == null)
+                {
+                    var msg = Json.Obj(Get(c0, "message"));
+                    text = Json.Get(msg, "content", "");
+                }
+                return text ?? "";
+            }
+            catch { return ""; }
+        }
+
+        static string ExtractMessage(string body)
+        {
+            try
+            {
+                var o = Json.Obj(Json.Parse(body));
+                var choices = Json.Arr(Get(o, "choices"));
+                if (choices.Count == 0) return null;
+                var c0 = Json.Obj(choices[0]);
+                var msg = Json.Obj(Get(c0, "message"));
+                string text = Json.Get(msg, "content", null);
+                if (text == null)
+                {
+                    var err = Json.Obj(Get(o, "error"));
+                    text = Json.Get(err, "message", null);
+                }
+                return text;
+            }
+            catch { return null; }
+        }
+
+        // ---------------- Ollama native endpoints -----------------------
+        public static List<AiModelInfo> OllamaTags(AiConfig cfg)
+        {
+            string url = RootUrl(cfg.BaseUrl) + "/api/tags";
+            var list = new List<AiModelInfo>();
+            try
+            {
+                var req = Create(url, cfg);
+                using (var resp = (HttpWebResponse)req.GetResponse())
+                using (var reader = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                {
+                    var root = Json.Obj(Json.Parse(reader.ReadToEnd()));
+                    foreach (var o in Json.Arr(Get(root, "models")))
+                    {
+                        var d = Json.Obj(o);
+                        list.Add(new AiModelInfo
+                        {
+                            Id = Json.Get(d, "name", Json.Get(d, "model", "")),
+                            Size = Json.Int(Get(d, "size"), 0),
+                            Modified = Json.Get(d, "modified_at", "")
+                        });
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                throw new Exception("无法连接 Ollama 服务（" + url + "）：" + ex.Message +
+                    "\n\n请确认已安装并运行：ollama serve");
+            }
+            return list;
+        }
+
+        public static void OllamaPull(AiConfig cfg, string model, Action<string, int> progress, CancellationToken token)
+        {
+            string url = RootUrl(cfg.BaseUrl) + "/api/pull";
+            string json = Json.Serialize(new Dictionary<string, object> { { "model", model }, { "stream", true } });
+            byte[] data = Encoding.UTF8.GetBytes(json);
+            var req = Create(url, cfg);
+            req.Method = "POST";
+            req.ContentLength = data.Length;
+            req.Timeout = 24 * 3600 * 1000;
+            req.ReadWriteTimeout = 24 * 3600 * 1000;
+            using (var reg = token.Register(delegate { try { req.Abort(); } catch { } }))
+            {
+                try
+                {
+                    using (var s = req.GetRequestStream()) s.Write(data, 0, data.Length);
+                    using (var resp = (HttpWebResponse)req.GetResponse())
+                    using (var reader = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+                    {
+                        string line;
+                        while ((line = reader.ReadLine()) != null)
+                        {
+                            if (token.IsCancellationRequested) break;
+                            if (line.Trim().Length == 0) continue;
+                            var o = Json.Obj(Json.Parse(line));
+                            string status = Json.Get(o, "status", "");
+                            long total = (long)Json.Dbl(Get(o, "total"), 0);
+                            long done = (long)Json.Dbl(Get(o, "completed"), 0);
+                            int pct = total > 0 ? (int)Math.Min(100, done * 100 / total) : -1;
+                            if (progress != null) progress(status, pct);
+                        }
+                    }
+                }
+                catch (WebException wex)
+                {
+                    string detail = "";
+                    try
+                    {
+                        if (wex.Response != null)
+                            using (var sr = new StreamReader(wex.Response.GetResponseStream()))
+                                detail = sr.ReadToEnd();
+                    }
+                    catch { }
+                    throw new Exception("拉取模型失败：" + wex.Message + (string.IsNullOrEmpty(detail) ? "" : "\n" + Trim(detail, 400)));
+                }
+            }
+        }
+
+        public static void OllamaDelete(AiConfig cfg, string model)
+        {
+            string url = RootUrl(cfg.BaseUrl) + "/api/delete";
+            string json = Json.Serialize(new Dictionary<string, object> { { "model", model } });
+            byte[] data = Encoding.UTF8.GetBytes(json);
+            var req = Create(url, cfg);
+            req.Method = "DELETE";
+            req.ContentLength = data.Length;
+            using (var s = req.GetRequestStream()) s.Write(data, 0, data.Length);
+            using (var resp = (HttpWebResponse)req.GetResponse()) { }
+        }
+    }
+
+    /// <summary>把选中的单个/多个文件拼成发送给模型的上下文（纯文本预算裁剪）。</summary>
+    public static class AiContext
+    {
+        public static string Build(List<string> files)
+        {
+            if (files == null || files.Count == 0) return "";
+            var sb = new StringBuilder();
+            sb.AppendLine("以下是需要分析的文件内容（由 AFM-EST 提供）：");
+            int totalLimit = Math.Max(100, AppConfig.Ai.MaxTotalKB) * 1024;
+            int perFile = Math.Max(20, AppConfig.Ai.MaxFileKB) * 1024;
+            int used = 0;
+            foreach (string f in files)
+            {
+                if (used >= totalLimit) { sb.AppendLine("\r\n[已达上下文上限，其余文件省略]"); break; }
+                int budget = Math.Min(perFile, totalLimit - used);
+                sb.AppendLine("\r\n===== 文件：" + f + " =====");
+                try
+                {
+                    var fi = new FileInfo(f);
+                    string ext = Path.GetExtension(f).ToLowerInvariant();
+                    if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".gif" || ext == ".bmp" || ext == ".ico" || ext == ".webp")
+                    {
+                        sb.AppendLine("（图片文件，" + Fmt.Size(fi.Length) + "；当前模型为文本模式，未发送图像内容）");
+                        continue;
+                    }
+                    if (TextFile.IsText(f))
+                    {
+                        Encoding enc; bool truncated; long size;
+                        string text = TextFile.ReadText(f, budget, out enc, out truncated, out size);
+                        sb.AppendLine("（" + Fmt.Size(size) + "，编码 " + enc.WebName + (truncated ? "，内容已截断" : "") + "）");
+                        sb.AppendLine(text);
+                        used += text.Length;
+                    }
+                    else
+                    {
+                        sb.AppendLine("（二进制文件，" + Fmt.Size(fi.Length) + "，未发送内容）");
+                    }
+                }
+                catch (Exception ex)
+                {
+                    sb.AppendLine("（读取失败：" + ex.Message + "）");
+                }
+            }
+            return sb.ToString();
+        }
+    }
+
+    public class AiPanel : UserControl
+    {
+        Label _lblConfig;
+        ComboBox _cbModel;
+        Button _btnConfig, _btnManage, _btnRefreshModels;
+        Label _lblFiles;
+        Button _btnClearFiles, _btnAttach;
+        RichTextBox _chat;
+        TextBox _input;
+        Button _btnSend, _btnStop, _btnClearChat;
+        ComboBox _cbTemplate;
+        Label _status;
+
+        List<string> _files = new List<string>();
+        List<ChatMessage> _history = new List<ChatMessage>();
+        CancellationTokenSource _cts;
+        readonly StringBuilder _buffer = new StringBuilder();
+        readonly object _bufLock = new object();
+        System.Windows.Forms.Timer _flushTimer;
+        int _assistantStart;
+        readonly StringBuilder _assistantText = new StringBuilder();
+        bool _busy;
+
+        public event Action<string> StatusChanged;
+
+        public AiPanel()
+        {
+            BuildUi();
+        }
+
+        void BuildUi()
+        {
+            BackColor = Theme.P.Window;
+
+            var top = new Panel { Dock = DockStyle.Top, Height = 76, Padding = new Padding(8, 6, 8, 2) };
+            _lblConfig = new Label { Left = 0, Top = 2, Width = 300, Height = 20, ForeColor = Theme.P.SubtleText, AutoEllipsis = true };
+            _btnConfig = new Button { Text = "AI 配置", Width = 78, Height = 24, Top = 0, Anchor = AnchorStyles.Top | AnchorStyles.Right };
+            _btnManage = new Button { Text = "模型管理", Width = 78, Height = 24, Top = 0, Anchor = AnchorStyles.Top | AnchorStyles.Right };
+            var lblModel = new Label { Text = "模型", Left = 0, Top = 36, Width = 36, Height = 22, TextAlign = ContentAlignment.MiddleLeft };
+            _cbModel = new ComboBox { Left = 38, Top = 33, Width = 210, DropDownStyle = ComboBoxStyle.DropDown };
+            _btnRefreshModels = new Button { Text = "刷新列表", Width = 78, Height = 24, Top = 32 };
+
+            top.Controls.AddRange(new Control[] { _lblConfig, _btnConfig, _btnManage, lblModel, _cbModel, _btnRefreshModels });
+            top.Resize += delegate
+            {
+                _btnManage.Left = top.Width - 82;
+                _btnConfig.Left = top.Width - 166;
+                _lblConfig.Width = Math.Max(120, top.Width - 180);
+                _btnRefreshModels.Left = Math.Min(top.Width - 84, _cbModel.Right + 6);
+            };
+
+            var attachBar = new Panel { Dock = DockStyle.Top, Height = 32, Padding = new Padding(8, 4, 8, 2) };
+            _lblFiles = new Label { Dock = DockStyle.Fill, Text = "上下文：无（可选中文件后点“添加”）", ForeColor = Theme.P.SubtleText, AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft };
+            _btnAttach = new Button { Text = "添加当前选中", Dock = DockStyle.Right, Width = 104, Height = 24 };
+            _btnClearFiles = new Button { Text = "清除", Dock = DockStyle.Right, Width = 52, Height = 24 };
+            attachBar.Controls.Add(_lblFiles);
+            attachBar.Controls.Add(_btnClearFiles);
+            attachBar.Controls.Add(_btnAttach);
+
+            _chat = new RichTextBox
+            {
+                Dock = DockStyle.Fill,
+                ReadOnly = true,
+                BorderStyle = BorderStyle.None,
+                Font = new Font("Microsoft YaHei UI", 9.5f),
+                BackColor = Theme.P.Surface,
+                ForeColor = Theme.P.Text,
+                DetectUrls = true
+            };
+            _chat.LinkClicked += delegate (object s, LinkClickedEventArgs e) { try { System.Diagnostics.Process.Start(e.LinkText); } catch { } };
+
+            var inputPanel = new Panel { Dock = DockStyle.Bottom, Height = 128, Padding = new Padding(8, 4, 8, 6) };
+            _cbTemplate = new ComboBox { Left = 0, Top = 0, Width = 150, DropDownStyle = ComboBoxStyle.DropDownList };
+            _cbTemplate.Items.AddRange(new object[] { "自由提问", "解析文件", "对比文件", "代码审查", "内容摘要", "提取要点 / TODO" });
+            _cbTemplate.SelectedIndex = 0;
+            _btnClearChat = new Button { Text = "清空对话", Width = 78, Height = 24, Top = 0, Anchor = AnchorStyles.Top | AnchorStyles.Right };
+            _btnSend = new Button { Text = "发送", Width = 72, Height = 30, Anchor = AnchorStyles.Bottom | AnchorStyles.Right };
+            _btnStop = new Button { Text = "停止", Width = 72, Height = 30, Enabled = false, Anchor = AnchorStyles.Bottom | AnchorStyles.Right };
+            _input = new TextBox { Multiline = true, ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.FixedSingle, Font = new Font("Microsoft YaHei UI", 9.5f), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom };
+
+            inputPanel.Controls.AddRange(new Control[] { _cbTemplate, _btnClearChat, _input, _btnSend, _btnStop });
+            inputPanel.Resize += delegate
+            {
+                int w = inputPanel.Width;
+                _btnClearChat.Left = w - 86;
+                _input.SetBounds(0, 28, Math.Max(120, w - 88), inputPanel.Height - 34);
+                _btnSend.SetBounds(w - 82, 32, 74, 30);
+                _btnStop.SetBounds(w - 82, 66, 74, 30);
+            };
+
+            _status = new Label { Dock = DockStyle.Bottom, Height = 22, Text = "", ForeColor = Theme.P.SubtleText, Padding = new Padding(8, 3, 0, 0) };
+
+            Controls.Add(_chat);
+            Controls.Add(_status);
+            Controls.Add(inputPanel);
+            Controls.Add(attachBar);
+            Controls.Add(top);
+
+            _btnConfig.Click += delegate { OpenConfig(); };
+            _btnManage.Click += delegate { OpenConfig(true); };
+            _btnRefreshModels.Click += delegate { ReloadModelList(); };
+            _btnAttach.Click += delegate
+            {
+                var form = FindForm() as MainForm;
+                if (form == null) return;
+                AttachFiles(form.ActivePane.GetSelectedPaths().Where(p => File.Exists(p)).ToList());
+            };
+            _btnClearFiles.Click += delegate { _files.Clear(); UpdateFileLabel(); };
+            _btnSend.Click += delegate { Send(); };
+            _btnStop.Click += delegate { StopStreaming(); };
+            _btnClearChat.Click += delegate { _chat.Clear(); _history.Clear(); _assistantText.Clear(); };
+            _input.KeyDown += delegate (object s, KeyEventArgs e)
+            {
+                if (e.Control && e.KeyCode == Keys.Enter)
+                {
+                    e.SuppressKeyPress = true;
+                    Send();
+                }
+            };
+            _cbModel.SelectedIndexChanged += delegate
+            {
+                string m = Convert.ToString(_cbModel.SelectedItem);
+                if (!string.IsNullOrEmpty(m)) { AppConfig.Ai.Model = m; UpdateConfigLabel(); }
+            };
+            _flushTimer = new System.Windows.Forms.Timer { Interval = 80 };
+            _flushTimer.Tick += delegate { FlushBuffer(); };
+            UpdateConfigLabel();
+        }
+
+        public void FocusInput()
+        {
+            _input.Focus();
+        }
+
+        public void ApplyTheme()
+        {
+            BackColor = Theme.P.Window;
+            _chat.BackColor = Theme.P.Surface;
+            _chat.ForeColor = Theme.P.Text;
+            _input.BackColor = Theme.P.Surface;
+            _input.ForeColor = Theme.P.Text;
+        }
+
+        void UpdateConfigLabel()
+        {
+            string prov = AppConfig.Ai.Provider;
+            string url = AppConfig.Ai.BaseUrl;
+            string model = string.IsNullOrEmpty(AppConfig.Ai.Model) ? "(未选择模型)" : AppConfig.Ai.Model;
+            _lblConfig.Text = prov + " · " + model + " · " + url;
+            if (string.IsNullOrEmpty(AppConfig.Ai.Model) || string.IsNullOrEmpty(AppConfig.Ai.BaseUrl))
+                _status.Text = "未配置模型：点右上「AI 配置」填写服务地址与 API Key，或点「模型管理」导入本地模型";
+        }
+
+        void OpenConfig(bool modelsTab = false)
+        {
+            using (var dlg = new AiSettingsDialog(modelsTab))
+            {
+                dlg.ShowDialog(this);
+            }
+            UpdateConfigLabel();
+            ReloadModelList();
+        }
+
+        public void ReloadModelList()
+        {
+            UpdateConfigLabel();
+            var cfg = AppConfig.Ai.Clone();
+            ThreadPool.QueueUserWorkItem(delegate(object _st)
+            {
+                List<AiModelInfo> models = null;
+                string error = null;
+                try { models = AiClient.ListModels(cfg); }
+                catch (Exception ex)
+                {
+                    error = ex.Message;
+                    try { models = AiClient.OllamaTags(cfg); error = null; }
+                    catch { }
+                }
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        _cbModel.Items.Clear();
+                        if (models != null)
+                        {
+                            foreach (var m in models) _cbModel.Items.Add(m.Id);
+                            if (!string.IsNullOrEmpty(AppConfig.Ai.Model)) _cbModel.Text = AppConfig.Ai.Model;
+                            else if (_cbModel.Items.Count > 0) { _cbModel.SelectedIndex = 0; AppConfig.Ai.Model = Convert.ToString(_cbModel.Items[0]); }
+                            _status.Text = "已连接，发现 " + models.Count + " 个模型";
+                        }
+                        else
+                        {
+                            if (!string.IsNullOrEmpty(AppConfig.Ai.Model)) _cbModel.Text = AppConfig.Ai.Model;
+                            _status.Text = "模型列表获取失败：" + (error ?? "未知错误");
+                        }
+                        UpdateConfigLabel();
+                    }));
+                }
+                catch { }
+            });
+        }
+
+        public void CheckConnection()
+        {
+            var cfg = AppConfig.Ai.Clone();
+            _status.Text = "正在检查连接...";
+            ThreadPool.QueueUserWorkItem(delegate(object _st)
+            {
+                string msg;
+                try
+                {
+                    var models = AiClient.ListModels(cfg);
+                    msg = "连接正常，模型 " + models.Count + " 个" + (models.Count > 0 ? "：" + string.Join(", ", models.Take(6).Select(x => x.Id).ToArray()) : "");
+                }
+                catch (Exception ex) { msg = "连接失败：" + ex.Message; }
+                try { BeginInvoke(new Action(delegate { _status.Text = msg; Msg.Info(msg); })); } catch { }
+            });
+        }
+
+        public void AttachFiles(List<string> paths)
+        {
+            if (paths == null) return;
+            foreach (string p in paths)
+            {
+                if (!File.Exists(p)) continue;
+                if (_files.Any(x => string.Equals(x, p, StringComparison.OrdinalIgnoreCase))) continue;
+                _files.Add(p);
+                if (_files.Count >= 12) break;
+            }
+            UpdateFileLabel();
+        }
+
+        // 自检用：当前已挂载到对话的文件数 / 文件标签文字
+        public int AttachedCount { get { return _files.Count; } }
+        public string AttachedLabel { get { return _lblFiles.Text; } }
+
+        void UpdateFileLabel()
+        {
+            if (_files.Count == 0)
+                _lblFiles.Text = "上下文：无（可选中文件后点“添加”）";
+            else
+            {
+                long total = 0;
+                foreach (string f in _files) { try { total += new FileInfo(f).Length; } catch { } }
+                _lblFiles.Text = "上下文：" + _files.Count + " 个文件 · " + Fmt.Size(total) + " · " + string.Join("；", _files.Take(3).Select(Path.GetFileName).ToArray()) + (_files.Count > 3 ? " 等" : "");
+            }
+        }
+
+        // 供命令行/外部调用：直接提问
+        public void Ask(string text)
+        {
+            if (string.IsNullOrWhiteSpace(text)) return;
+            _input.Text = text;
+            if (string.IsNullOrEmpty(AppConfig.Ai.Model))
+            {
+                try
+                {
+                    var models = AiClient.ListModels(AppConfig.Ai.Clone());
+                    if (models.Count == 0) models = AiClient.OllamaTags(AppConfig.Ai.Clone());
+                    if (models.Count > 0)
+                    {
+                        AppConfig.Ai.Model = models[0].Id;
+                        _cbModel.Items.Clear();
+                        foreach (var m in models) _cbModel.Items.Add(m.Id);
+                        _cbModel.Text = AppConfig.Ai.Model;
+                        UpdateConfigLabel();
+                    }
+                }
+                catch { }
+            }
+            Send();
+        }
+
+        public void RunTemplate(string which)
+        {
+            switch (which)
+            {
+                case "compare": _cbTemplate.SelectedIndex = 2; break;
+                case "analyze": _cbTemplate.SelectedIndex = 1; break;
+                case "review": _cbTemplate.SelectedIndex = 3; break;
+                case "summary": _cbTemplate.SelectedIndex = 4; break;
+            }
+            Send();
+        }
+
+        string TemplatePrompt()
+        {
+            switch (_cbTemplate.SelectedIndex)
+            {
+                case 1: return "请逐个解析以下文件：用途、结构/关键内容、值得注意的问题，并给出改进建议。";
+                case 2: return "请对比以下文件的相同点与差异，说明差异带来的影响，并给出结论。";
+                case 3: return "请对以下代码文件做审查：指出缺陷、风险与可读性问题，并给出具体修改建议（必要时给出代码）。";
+                case 4: return "请为以下文件生成结构化摘要：核心内容、要点清单、结论。";
+                case 5: return "请从以下文件中提取关键要点、待办事项（TODO）与风险项，用清单呈现。";
+                default: return "";
+            }
+        }
+
+        void Append(string text, Color color, Font font, bool newLine)
+        {
+            _chat.SelectionStart = _chat.TextLength;
+            _chat.SelectionLength = 0;
+            _chat.SelectionColor = color;
+            _chat.SelectionFont = font;
+            _chat.AppendText(text + (newLine ? "\r\n" : ""));
+            _chat.SelectionStart = _chat.TextLength;
+            _chat.ScrollToCaret();
+        }
+
+        void Send()
+        {
+            if (_busy) return;
+            string userText = _input.Text.Trim();
+            string tpl = TemplatePrompt();
+            if (userText.Length == 0 && _files.Count == 0) { Msg.Info("请输入问题，或先添加要分析的文件。"); return; }
+            if (string.IsNullOrEmpty(AppConfig.Ai.Model))
+            {
+                Msg.Info("尚未选择模型。请先打开“AI 配置”，获取并选择本地模型。");
+                OpenConfig(false);
+                return;
+            }
+
+            string question = userText.Length > 0 ? userText : tpl;
+            if (userText.Length > 0 && tpl.Length > 0) question = tpl + "\n\n补充要求：" + userText;
+
+            string context = BuildContext(_files);
+            var content = new StringBuilder();
+            if (context.Length > 0) content.Append(context).Append("\r\n\r\n");
+            content.Append(question);
+
+            _history.Add(new ChatMessage("user", content.ToString()));
+            if (_history.Count > 12) _history.RemoveRange(0, _history.Count - 12);
+
+            Append("\r\n你  ·  " + DateTime.Now.ToString("HH:mm") + "\r\n", Theme.P.Accent, new Font("Microsoft YaHei UI", 9f, FontStyle.Bold), true);
+            Append(_files.Count > 0 ? "[附带 " + _files.Count + " 个文件] " + question : question, Theme.P.Text, new Font("Microsoft YaHei UI", 9.5f), true);
+            Append("AI  ·  " + AppConfig.Ai.Model + "\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 9f, FontStyle.Bold), true);
+
+            _assistantStart = _chat.TextLength;
+            _assistantText.Clear();
+            _input.Clear();
+            _busy = true;
+            _btnSend.Enabled = false;
+            _btnStop.Enabled = true;
+            _status.Text = "正在请求 " + AppConfig.Ai.BaseUrl + " ...";
+            _cts = new CancellationTokenSource();
+            _flushTimer.Start();
+
+            var cfg = AppConfig.Ai.Clone();
+            var msgs = new List<ChatMessage>();
+            msgs.Add(new ChatMessage("system", cfg.SystemPrompt));
+            msgs.AddRange(_history);
+            var token = _cts.Token;
+
+            var thread = new Thread(delegate ()
+            {
+                string error = null;
+                string answer = "";
+                try
+                {
+                    answer = AiClient.Chat(cfg, msgs, delegate (string delta)
+                    {
+                        lock (_bufLock) _buffer.Append(delta);
+                    }, token);
+                }
+                catch (OperationCanceledException) { error = "已停止"; }
+                catch (Exception ex) { error = ex.Message; }
+                try
+                {
+                    BeginInvoke(new Action(delegate { OnDone(answer, error); }));
+                }
+                catch { }
+            });
+            thread.IsBackground = true;
+            thread.Start();
+        }
+
+        void OnDone(string answer, string error)
+        {
+            FlushBuffer();
+            _flushTimer.Stop();
+            _busy = false;
+            _btnSend.Enabled = true;
+            _btnStop.Enabled = false;
+            if (!string.IsNullOrEmpty(error) && error != "已停止")
+            {
+                Append("\r\n[错误] " + error + "\r\n", Color.FromArgb(200, 60, 60), new Font("Microsoft YaHei UI", 9f), true);
+                _status.Text = "请求失败";
+                return;
+            }
+            string text = _assistantText.ToString();
+            if (text.Length > 0)
+            {
+                _history.Add(new ChatMessage("assistant", text));
+                ReformatAssistant(text);
+            }
+            if (error == "已停止") Append("\r\n[已停止生成]\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 9f), true);
+            _status.Text = "完成 · " + text.Length + " 字符";
+        }
+
+        void FlushBuffer()
+        {
+            string chunk;
+            lock (_bufLock)
+            {
+                if (_buffer.Length == 0) return;
+                chunk = _buffer.ToString();
+                _buffer.Clear();
+            }
+            _assistantText.Append(chunk);
+            Append(chunk, Theme.P.Text, new Font("Microsoft YaHei UI", 9.5f), false);
+        }
+
+        void ReformatAssistant(string text)
+        {
+            try
+            {
+                _chat.Select(_assistantStart, _chat.TextLength - _assistantStart);
+                _chat.SelectedText = "";
+                _chat.SelectionStart = _assistantStart;
+                AppendMarkdown(text);
+                _chat.SelectionStart = _chat.TextLength;
+                _chat.ScrollToCaret();
+            }
+            catch (Exception ex) { Log.Warn("格式化回复失败: " + ex.Message); }
+        }
+
+        void AppendMarkdown(string md)
+        {
+            bool inCode = false;
+            foreach (string raw in md.Replace("\r\n", "\n").Split('\n'))
+            {
+                string line = raw.TrimEnd();
+                if (line.TrimStart().StartsWith("```"))
+                {
+                    inCode = !inCode;
+                    continue;
+                }
+                if (inCode)
+                {
+                    Append(line + "\r\n", Theme.P.Dark ? Color.FromArgb(170, 220, 255) : Color.FromArgb(30, 60, 100), new Font("Consolas", 9.5f), false);
+                    continue;
+                }
+                if (line.StartsWith("#"))
+                {
+                    Append(line.TrimStart('#').Trim() + "\r\n", Theme.P.Text, new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold), false);
+                    continue;
+                }
+                AppendInline(line + "\r\n");
+            }
+        }
+
+        void AppendInline(string line)
+        {
+            int i = 0;
+            var normal = new Font("Microsoft YaHei UI", 9.5f);
+            while (i < line.Length)
+            {
+                int b = line.IndexOf("**", i, StringComparison.Ordinal);
+                int c = line.IndexOf("`", i, StringComparison.Ordinal);
+                int next = -1;
+                bool bold = false;
+                if (b >= 0 && (c < 0 || b < c)) { next = b; bold = true; }
+                else if (c >= 0) { next = c; }
+                if (next < 0)
+                {
+                    Append(line.Substring(i), Theme.P.Text, normal, false);
+                    return;
+                }
+                if (next > i) Append(line.Substring(i, next - i), Theme.P.Text, normal, false);
+                string marker = bold ? "**" : "`";
+                int end = line.IndexOf(marker, next + marker.Length, StringComparison.Ordinal);
+                if (end < 0) { Append(line.Substring(next), Theme.P.Text, normal, false); return; }
+                string inner = line.Substring(next + marker.Length, end - next - marker.Length);
+                if (bold) Append(inner, Theme.P.Text, new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold), false);
+                else Append(inner, Theme.P.Dark ? Color.FromArgb(170, 220, 255) : Color.FromArgb(140, 40, 90), new Font("Consolas", 9.5f), false);
+                i = end + marker.Length;
+            }
+        }
+
+        string BuildContext(List<string> files)
+        {
+            return AiContext.Build(files);
+        }
+
+        public void StopStreaming()
+        {
+            if (_cts != null)
+            {
+                try { _cts.Cancel(); } catch { }
+                _status.Text = "已请求停止...";
+            }
+        }
+    }
+}

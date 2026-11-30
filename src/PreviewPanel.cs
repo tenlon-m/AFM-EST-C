@@ -1,0 +1,930 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.IO;
+using System.IO.Compression;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using System.Windows.Forms;
+
+namespace AfmEst
+{
+    public class PreviewPanel : UserControl
+    {
+        Label _title;
+        ToolStrip _bar;
+        Panel _host;
+        string _path;
+        Image _image;
+        bool _zoomFit = true;
+
+        public PreviewPanel()
+        {
+            BuildUi();
+        }
+
+        void BuildUi()
+        {
+            BackColor = Theme.P.Window;
+
+            var top = new Panel { Dock = DockStyle.Top, Height = 34, Padding = new Padding(8, 4, 6, 2) };
+            _title = new Label { Dock = DockStyle.Fill, Text = "预览", AutoEllipsis = true, TextAlign = ContentAlignment.MiddleLeft, Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold) };
+            top.Controls.Add(_title);
+
+            _bar = new ToolStrip();
+            _bar.Dock = DockStyle.Top;
+            _bar.GripStyle = ToolStripGripStyle.Hidden;
+            _bar.Height = 30;
+            _bar.Padding = new Padding(4, 1, 4, 1);
+            _bar.Items.Add(BarButton("\uE8E5", "打开", delegate { if (_path != null) Shell.Open(_path); }));
+            _bar.Items.Add(BarButton("\uE8C8", "复制路径", delegate { if (_path != null) Shell.CopyText(_path); }));
+            _bar.Items.Add(BarButton("\uE72C", "刷新", delegate { ShowPath(_path); }));
+            _bar.Items.Add(new ToolStripSeparator());
+            _bar.Items.Add(BarButton("\uE71E", "适应窗口", delegate { _zoomFit = true; ApplyImageMode(); }));
+            _bar.Items.Add(BarButton("\uE8A3", "原始大小", delegate { _zoomFit = false; ApplyImageMode(); }));
+
+            _host = new Panel { Dock = DockStyle.Fill, BackColor = Theme.P.Surface, Padding = new Padding(1) };
+
+            Controls.Add(_host);
+            Controls.Add(_bar);
+            Controls.Add(top);
+        }
+
+        ToolStripButton BarButton(string glyph, string tip, EventHandler handler)
+        {
+            var b = new ToolStripButton();
+            b.Text = glyph;
+            b.Font = new Font("Segoe MDL2 Assets", 11f);
+            b.ToolTipText = tip;
+            b.DisplayStyle = ToolStripItemDisplayStyle.Text;
+            b.AutoSize = false;
+            b.Width = 28;
+            b.Click += handler;
+            return b;
+        }
+
+        public void ApplyTheme()
+        {
+            BackColor = Theme.P.Window;
+            _host.BackColor = Theme.P.Surface;
+            _bar.BackColor = Theme.P.Toolbar;
+            _bar.Renderer = new FlatToolStripRenderer();
+            _bar.ForeColor = Theme.P.Text;
+            if (_path != null) ShowPath(_path);
+        }
+
+        void ClearHost()
+        {
+            _host.SuspendLayout();
+            foreach (Control c in _host.Controls) c.Dispose();
+            _host.Controls.Clear();
+            _host.ResumeLayout();
+            if (_image != null) { _image.Dispose(); _image = null; }
+        }
+
+        public void ShowPath(string path)
+        {
+            _path = path;
+            _legacyToken++;
+            ClearHost();
+            if (string.IsNullOrEmpty(path))
+            {
+                _title.Text = "预览";
+                ShowHint("选择文件以查看预览");
+                return;
+            }
+            if (Directory.Exists(path))
+            {
+                ShowFolder(path);
+                return;
+            }
+            if (!File.Exists(path))
+            {
+                _title.Text = Path.GetFileName(path);
+                ShowHint("文件不存在或已被移动");
+                return;
+            }
+
+            _title.Text = Path.GetFileName(path) + "   ·   " + Fmt.Size(new FileInfo(path).Length);
+            string ext = Path.GetExtension(path).ToLowerInvariant();
+
+            if (FilePane.IsArchive(path))
+            {
+                if (ext == ".zip") ShowArchive(path);
+                else ShowArchive7z(path);
+                return;
+            }
+            if (IsImage(ext))
+            {
+                ShowImage(path);
+                return;
+            }
+            if (OfficePreview.IsWord(ext))
+            {
+                ShowWord(path);
+                return;
+            }
+            if (ext == ".csv")
+            {
+                ShowSheet(path, true);
+                return;
+            }
+            if (OfficePreview.IsSheet(ext))
+            {
+                ShowSheet(path, false);
+                return;
+            }
+            if (OfficePreview.IsSlide(ext))
+            {
+                ShowSlide(path);
+                return;
+            }
+            if (LegacyOffice.IsLegacyDoc(ext)) { ShowLegacyWord(path); return; }
+            if (LegacyOffice.IsLegacySheet(ext)) { ShowLegacySheet(path); return; }
+            if (LegacyOffice.IsLegacySlide(ext)) { ShowLegacySlide(path); return; }
+            if (ext == ".pdf")
+            {
+                ShowPdf(path);
+                return;
+            }
+            if (IsMedia(ext))
+            {
+                ShowMedia(path, ext);
+                return;
+            }
+            if (TextFile.IsText(path) || IsLikelyText(path))
+            {
+                ShowText(path);
+                return;
+            }
+            ShowHex(path);
+        }
+
+        static bool IsImage(string ext)
+        {
+            return ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".bmp" || ext == ".gif" || ext == ".ico" || ext == ".tif" || ext == ".tiff" ||
+                   ext == ".webp" || ext == ".heic" || ext == ".heif" || ext == ".avif" || ext == ".jfif" || ext == ".dib" || ext == ".wmf" || ext == ".emf";
+        }
+
+        static bool IsMedia(string ext)
+        {
+            return ext == ".mp3" || ext == ".wav" || ext == ".flac" || ext == ".aac" || ext == ".m4a" || ext == ".ogg" ||
+                   ext == ".mp4" || ext == ".mkv" || ext == ".avi" || ext == ".mov" || ext == ".wmv" || ext == ".webm" || ext == ".flv";
+        }
+
+        static bool IsLikelyText(string path)
+        {
+            try
+            {
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    int len = (int)Math.Min(2048, fs.Length);
+                    byte[] buf = new byte[len];
+                    int n = fs.Read(buf, 0, len);
+                    for (int i = 0; i < n; i++)
+                        if (buf[i] == 0) return false;
+                    return true;
+                }
+            }
+            catch { return false; }
+        }
+
+        void ShowHint(string text)
+        {
+            var lbl = new Label { Dock = DockStyle.Fill, Text = text, TextAlign = ContentAlignment.MiddleCenter, ForeColor = Theme.P.SubtleText };
+            _host.Controls.Add(lbl);
+        }
+
+        void ShowFolder(string path)
+        {
+            _title.Text = Path.GetFileName(path.TrimEnd('\\'));
+            if (string.IsNullOrEmpty(_title.Text)) _title.Text = path;
+            var panel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(16), AutoScroll = true };
+            var stack = new FlowLayoutPanel { Dock = DockStyle.Top, FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false };
+            AddInfoRow(stack, "位置", path);
+            AddInfoRow(stack, "类型", "文件夹");
+            try
+            {
+                var di = new DirectoryInfo(path);
+                AddInfoRow(stack, "创建时间", Fmt.DateTime2(di.CreationTime));
+                AddInfoRow(stack, "修改时间", Fmt.DateTime2(di.LastWriteTime));
+                AddInfoRow(stack, "属性", di.Attributes.ToString());
+                int files = 0, dirs = 0;
+                try { files = di.EnumerateFiles().Count(); dirs = di.EnumerateDirectories().Count(); } catch { }
+                AddInfoRow(stack, "直接包含", files + " 个文件, " + dirs + " 个文件夹");
+            }
+            catch (Exception ex) { AddInfoRow(stack, "错误", ex.Message); }
+            var sizeRow = AddInfoRow(stack, "总大小", "计算中...");
+            panel.Controls.Add(stack);
+            _host.Controls.Add(panel);
+
+            ThreadPool.QueueUserWorkItem(delegate(object _st)
+            {
+                long size = FsUtil.DirectorySize(path, CancellationToken.None);
+                try { BeginInvoke(new Action(delegate { sizeRow.Text = Fmt.Size(size); })); } catch { }
+            });
+        }
+
+        Label AddInfoRow(FlowLayoutPanel parent, string key, string value)
+        {
+            var row = new Panel { Width = Math.Max(200, _host.Width - 50), Height = 26, Margin = new Padding(0, 2, 0, 2) };
+            var k = new Label { Text = key, Dock = DockStyle.Left, Width = 92, ForeColor = Theme.P.SubtleText, TextAlign = ContentAlignment.MiddleLeft };
+            var v = new Label { Text = value, Dock = DockStyle.Fill, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
+            row.Controls.Add(v);
+            row.Controls.Add(k);
+            parent.Controls.Add(row);
+            return v;
+        }
+
+        void ShowText(string path)
+        {
+            var rtb = new RichTextBox();
+            rtb.Dock = DockStyle.Fill;
+            rtb.ReadOnly = true;
+            rtb.BorderStyle = BorderStyle.None;
+            rtb.WordWrap = false;
+            rtb.DetectUrls = false;
+            rtb.BackColor = Theme.P.Surface;
+            rtb.ForeColor = Theme.P.Text;
+            rtb.Font = new Font("Consolas", 9.5f);
+            string ext = Path.GetExtension(path).ToLowerInvariant();
+            if (ext == ".md" || ext == ".txt" || ext == ".log" || ext == ".csv")
+                rtb.Font = new Font("Microsoft YaHei UI", 9.5f);
+
+            // 底栏：左边显示探测到的编码/大小，右边可手动切换编码（自动识别不准时可自救）
+            var bar = new Panel { Dock = DockStyle.Bottom, Height = 26, Padding = new Padding(8, 3, 6, 2) };
+            var note = new Label { Dock = DockStyle.Fill, ForeColor = Theme.P.SubtleText, TextAlign = ContentAlignment.MiddleLeft, AutoEllipsis = true };
+            var cb = new ComboBox { Dock = DockStyle.Right, Width = 104, DropDownStyle = ComboBoxStyle.DropDownList, FlatStyle = FlatStyle.Flat };
+            cb.Items.AddRange(new object[] { "自动识别", "UTF-8", "ANSI(GBK)", "UTF-16 LE", "UTF-16 BE", "Latin-1" });
+            bar.Controls.Add(note);
+            bar.Controls.Add(cb);
+
+            Action<Encoding> load = delegate(Encoding forced)
+            {
+                try
+                {
+                    Encoding enc;
+                    bool truncated;
+                    long size;
+                    string text = forced == null
+                        ? TextFile.ReadText(path, 600 * 1024, out enc, out truncated, out size)
+                        : TextFile.ReadTextWith(path, 600 * 1024, forced, out enc, out truncated, out size);
+                    if (ext == ".md") RenderMarkdown(rtb, text);
+                    else rtb.Text = text.Replace("\r\n", "\n").Replace("\n", "\r\n");
+                    note.Text = "编码 " + EncName(enc) + (forced != null ? "（手动）" : "") + "  ·  " + Fmt.Size(size) + (truncated ? "（仅显示前 600 KB）" : "");
+                }
+                catch (Exception ex)
+                {
+                    rtb.Text = "无法读取文件：\r\n" + ex.Message;
+                }
+            };
+
+            bool loading = true;
+            cb.SelectedIndexChanged += delegate
+            {
+                if (loading) return;
+                Encoding sel = null;
+                switch (cb.SelectedIndex)
+                {
+                    case 1: sel = new UTF8Encoding(false); break;
+                    case 2: try { sel = Encoding.GetEncoding(54936); } catch { sel = Encoding.Default; } break;
+                    case 3: sel = Encoding.Unicode; break;
+                    case 4: sel = Encoding.BigEndianUnicode; break;
+                    case 5: sel = Encoding.GetEncoding(28591); break;
+                }
+                load(sel);
+            };
+            cb.SelectedIndex = 0;
+            loading = false;
+            load(null);
+
+            _host.Controls.Add(rtb);
+            _host.Controls.Add(bar);
+        }
+
+        static string EncName(Encoding enc)
+        {
+            if (enc == null) return "?";
+            try
+            {
+                int cp = enc.CodePage;
+                if (cp == 65001) return "UTF-8";
+                if (cp == 54936) return "GB18030";
+                if (cp == 936) return "GBK";
+                if (cp == 1200) return "UTF-16 LE";
+                if (cp == 1201) return "UTF-16 BE";
+                if (cp == 12000) return "UTF-32 LE";
+                if (cp == 12001) return "UTF-32 BE";
+                if (cp == 28591) return "Latin-1";
+                return enc.WebName;
+            }
+            catch { return "?"; }
+        }
+
+        void ShowImage(string path)
+        {
+            try
+            {
+                _image = ImageLoader.Load(path);
+            }
+            catch (Exception ex)
+            {
+                ShowHint("无法加载图片：" + ex.Message);
+                return;
+            }
+            var pb = new PictureBox();
+            pb.Dock = DockStyle.Fill;
+            pb.BackColor = Theme.P.Dark ? Color.FromArgb(30, 30, 30) : Color.FromArgb(250, 250, 250);
+            pb.SizeMode = PictureBoxSizeMode.Zoom;
+            pb.Image = _image;
+            pb.DoubleClick += delegate { Shell.Open(path); };
+            _host.Controls.Add(pb);
+            ApplyImageMode();
+            var info = new Label
+            {
+                Dock = DockStyle.Bottom,
+                Height = 22,
+                Text = " " + _image.Width + " × " + _image.Height + " px   ·   双击用默认查看器打开",
+                ForeColor = Theme.P.SubtleText
+            };
+            _host.Controls.Add(info);
+            info.BringToFront();
+            _host.Tag = pb;
+        }
+
+        void ApplyImageMode()
+        {
+            var pb = _host.Tag as PictureBox;
+            if (pb == null || _image == null) return;
+            if (_zoomFit) pb.SizeMode = PictureBoxSizeMode.Zoom;
+            else
+            {
+                pb.SizeMode = PictureBoxSizeMode.AutoSize;
+                pb.Location = new Point(0, 0);
+            }
+        }
+
+        void ShowMedia(string path, string ext)
+        {
+            var panel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(16) };
+            var stack = new FlowLayoutPanel { Dock = DockStyle.Top, FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false };
+            var fi = new FileInfo(path);
+            AddInfoRow(stack, "文件", fi.Name);
+            AddInfoRow(stack, "类型", ext.TrimStart('.').ToUpperInvariant() + " 媒体");
+            AddInfoRow(stack, "大小", Fmt.Size(fi.Length));
+            AddInfoRow(stack, "修改时间", Fmt.DateTime2(fi.LastWriteTime));
+            var btn = new Button { Text = "用系统播放器打开", Width = 160, Height = 30, Margin = new Padding(0, 10, 0, 0) };
+            btn.Click += delegate { Shell.Open(path); };
+            stack.Controls.Add(btn);
+            panel.Controls.Add(stack);
+            _host.Controls.Add(panel);
+        }
+
+        void ShowArchive7z(string path)
+        {
+            var lv = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, BorderStyle = BorderStyle.None };
+            lv.Columns.Add("名称", 260);
+            lv.Columns.Add("大小", 90, HorizontalAlignment.Right);
+            lv.Columns.Add("压缩后", 90, HorizontalAlignment.Right);
+            lv.Columns.Add("修改时间", 130);
+            lv.BackColor = Theme.P.Surface;
+            lv.ForeColor = Theme.P.Text;
+            var note = new Label { Dock = DockStyle.Bottom, Height = 22, ForeColor = Theme.P.SubtleText, Text = " 双击条目可解压到临时目录并用默认程序打开" };
+            try
+            {
+                var entries = SevenZip.List(path);
+                if (entries.Count == 0) { ShowHint("压缩包为空或无法识别"); return; }
+                foreach (var e in entries)
+                {
+                    if (e.IsDir) continue;
+                    var it = new ListViewItem(e.Name);
+                    it.SubItems.Add(Fmt.Size(e.Size));
+                    it.SubItems.Add(Fmt.Size(e.Packed));
+                    it.SubItems.Add(Fmt.DateTime2(e.Modified));
+                    it.Tag = e.Name;
+                    lv.Items.Add(it);
+                }
+                note.Text = " " + entries.Count + " 个条目 · 引擎 " + Path.GetFileName(SevenZip.ExePath ?? "7-Zip")
+                    + " · 双击条目可解压并用默认程序打开";
+            }
+            catch (Exception ex)
+            {
+                ShowHint("无法读取压缩包：" + ex.Message);
+                return;
+            }
+            lv.DoubleClick += delegate
+            {
+                if (lv.SelectedItems.Count == 0) return;
+                string name = Convert.ToString(lv.SelectedItems[0].Tag);
+                ExtractEntry7z(path, name);
+            };
+            _host.Controls.Add(lv);
+            _host.Controls.Add(note);
+        }
+
+        void ExtractEntry7z(string archive, string entryName)
+        {
+            try
+            {
+                string temp = Path.Combine(Path.GetTempPath(), "AFM-EST-preview");
+                string err;
+                if (!SevenZip.ExtractOne(archive, entryName, temp, out err)) { Msg.Error("解压条目失败：" + err); return; }
+                string target = Path.Combine(temp, entryName.Replace('/', '\\'));
+                if (File.Exists(target)) Shell.Open(target);
+            }
+            catch (Exception ex) { Msg.Error("解压条目失败：" + ex.Message); }
+        }
+
+        // ---------------- Word / Excel / PPT ----------------
+        RichTextBox MakeReadonlyBox(Font font)
+        {
+            var rtb = new RichTextBox
+            {
+                Dock = DockStyle.Fill,
+                ReadOnly = true,
+                BorderStyle = BorderStyle.None,
+                WordWrap = true,
+                DetectUrls = false,
+                BackColor = Theme.P.Surface,
+                ForeColor = Theme.P.Text,
+                Font = font
+            };
+            return rtb;
+        }
+
+        void ShowWord(string path)
+        {
+            var rtb = MakeReadonlyBox(new Font("Microsoft YaHei UI", 10f));
+            var note = new Label { Dock = DockStyle.Bottom, Height = 22, ForeColor = Theme.P.SubtleText };
+            try
+            {
+                int paras, tables;
+                string text = OfficePreview.ReadDocxText(path, out paras, out tables);
+                rtb.Text = text.Replace("\n", "\r\n");
+                note.Text = " Word 文档 · " + paras + " 段 · " + tables + " 个表格（仅正文，图片与版式不显示）";
+            }
+            catch (Exception ex)
+            {
+                rtb.Text = "无法读取 Word 文档：\r\n" + ex.Message;
+            }
+            _host.Controls.Add(rtb);
+            _host.Controls.Add(note);
+        }
+
+        void ShowSlide(string path)
+        {
+            var rtb = MakeReadonlyBox(new Font("Microsoft YaHei UI", 9.5f));
+            var note = new Label { Dock = DockStyle.Bottom, Height = 22, ForeColor = Theme.P.SubtleText };
+            try
+            {
+                int slides;
+                string text = OfficePreview.ReadPptxText(path, out slides);
+                rtb.Text = text.Replace("\n", "\r\n");
+                note.Text = " 演示文稿 · 共 " + slides + " 页（按页列出文字）";
+            }
+            catch (Exception ex) { rtb.Text = "无法读取演示文稿：\r\n" + ex.Message; }
+            _host.Controls.Add(rtb);
+            _host.Controls.Add(note);
+        }
+
+        void ShowSheet(string path, bool csv)
+        {
+            var grid = MakeGrid();
+            var note = new Label { Dock = DockStyle.Bottom, Height = 22, ForeColor = Theme.P.SubtleText };
+            try
+            {
+                List<string[]> rows;
+                int cols = 24;
+                if (csv)
+                {
+                    rows = new List<string[]>();
+                    string text = TextFile.ReadText(path, 400 * 1024, out _, out _, out _);
+                    foreach (var line in text.Replace("\r\n", "\n").Split('\n'))
+                    {
+                        if (rows.Count >= 500) break;
+                        rows.Add(line.Split(','));
+                    }
+                    note.Text = " CSV · " + rows.Count + " 行";
+                }
+                else
+                {
+                    var sheet = OfficePreview.ReadSheet(path, 0, 500, cols);
+                    rows = sheet.Rows;
+                    note.Text = " Excel · " + rows.Count + " 行" + (sheet.Truncated ? "（仅显示前 500 行）" : "") + " · 仅显示第一个工作表";
+                }
+
+                for (int c = 0; c < cols; c++)
+                {
+                    string head = CsvColumnName(c);
+                    grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = head, Width = 96, SortMode = DataGridViewColumnSortMode.NotSortable });
+                }
+                int max = Math.Min(rows.Count, 500);
+                for (int r = 0; r < max; r++)
+                {
+                    var arr = rows[r];
+                    var vals = new object[cols];
+                    for (int c = 0; c < cols; c++) vals[c] = c < arr.Length ? (arr[c] ?? "") : "";
+                    grid.Rows.Add(vals);
+                }
+                if (rows.Count == 0) note.Text += " · 没有内容";
+            }
+            catch (Exception ex) { note.Text = "无法读取表格：" + ex.Message; }
+            _host.Controls.Add(grid);
+            _host.Controls.Add(note);
+        }
+
+        DataGridView MakeGrid()
+        {
+            var grid = new DataGridView
+            {
+                Dock = DockStyle.Fill,
+                ReadOnly = true,
+                AllowUserToAddRows = false,
+                AllowUserToDeleteRows = false,
+                AllowUserToOrderColumns = false,
+                RowHeadersWidth = 56,
+                BorderStyle = BorderStyle.None,
+                BackgroundColor = Theme.P.Surface,
+                GridColor = Theme.P.Dark ? Color.FromArgb(64, 64, 64) : Color.FromArgb(228, 228, 228),
+                EnableHeadersVisualStyles = false,
+                Font = new Font("Microsoft YaHei UI", 9f)
+            };
+            grid.ColumnHeadersDefaultCellStyle.BackColor = Theme.P.Dark ? Color.FromArgb(48, 48, 48) : Color.FromArgb(246, 246, 246);
+            grid.ColumnHeadersDefaultCellStyle.ForeColor = Theme.P.Text;
+            grid.DefaultCellStyle.BackColor = Theme.P.Surface;
+            grid.DefaultCellStyle.ForeColor = Theme.P.Text;
+            grid.DefaultCellStyle.SelectionBackColor = Color.FromArgb(0, 120, 212);
+            grid.DefaultCellStyle.SelectionForeColor = Color.White;
+            return grid;
+        }
+
+        void FillGrid(DataGridView grid, List<string[]> rows, int cols)
+        {
+            for (int c = 0; c < cols; c++)
+            {
+                string head = CsvColumnName(c);
+                grid.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = head, Width = 96, SortMode = DataGridViewColumnSortMode.NotSortable });
+            }
+            int max = Math.Min(rows.Count, 500);
+            for (int r = 0; r < max; r++)
+            {
+                var arr = rows[r];
+                var vals = new object[cols];
+                for (int c = 0; c < cols; c++) vals[c] = c < arr.Length ? (arr[c] ?? "") : "";
+                grid.Rows.Add(vals);
+            }
+        }
+
+        // ---------------- 旧版 Office / WPS：借本机 COM 只读解析 ----------------
+        int _legacyToken;
+
+        static string EngineName(string progId)
+        {
+            if (string.IsNullOrEmpty(progId)) return "Office";
+            string id = progId.ToLowerInvariant();
+            if (id.StartsWith("kwps") || id.StartsWith("ket") || id.StartsWith("kwpp")) return "WPS";
+            if (id.StartsWith("word")) return "Word";
+            if (id.StartsWith("excel")) return "Excel";
+            if (id.StartsWith("powerpoint")) return "PowerPoint";
+            return progId;
+        }
+
+        void RunBackground(WaitCallback work)
+        {
+            ThreadPool.QueueUserWorkItem(work);
+        }
+
+        void Post(Action a)
+        {
+            try { if (IsHandleCreated && !IsDisposed) BeginInvoke(a); } catch { }
+        }
+
+        void ShowLegacyWord(string path)
+        {
+            var box = MakeReadonlyBox(new Font("Microsoft YaHei UI", 10f));
+            box.Text = "正在调用本机 Word / WPS 解析文档…\r\n（只读打开，不会修改原文件）";
+            var note = new Label { Dock = DockStyle.Bottom, Height = 22, ForeColor = Theme.P.SubtleText, Text = " 正在解析…" };
+            _host.Controls.Add(box);
+            _host.Controls.Add(note);
+            int token = _legacyToken;
+            RunBackground(delegate(object _)
+            {
+                var r = LegacyOffice.ReadDoc(path, 20000);
+                Post(delegate
+                {
+                    if (token != _legacyToken || box.IsDisposed) return;
+                    if (!r.Ok)
+                    {
+                        box.Text = "没有解析出内容。\r\n\r\n本机未检测到可用的 Word / WPS（或拒绝自动化调用）。\r\n双击可用默认程序打开。";
+                        note.Text = " 无法解析（缺少 Office / WPS）";
+                        return;
+                    }
+                    box.Text = (r.Text ?? "").Replace("\n", "\r\n");
+                    note.Text = " 旧版文档 · 由 " + EngineName(r.Engine) + " 只读解析（仅文字，版式与图片不显示）";
+                });
+            });
+        }
+
+        void ShowLegacySlide(string path)
+        {
+            var box = MakeReadonlyBox(new Font("Microsoft YaHei UI", 9.5f));
+            box.Text = "正在调用本机 PowerPoint / WPS 解析演示文稿…";
+            var note = new Label { Dock = DockStyle.Bottom, Height = 22, ForeColor = Theme.P.SubtleText, Text = " 正在解析…" };
+            _host.Controls.Add(box);
+            _host.Controls.Add(note);
+            int token = _legacyToken;
+            RunBackground(delegate(object _)
+            {
+                var r = LegacyOffice.ReadSlides(path, 200);
+                Post(delegate
+                {
+                    if (token != _legacyToken || box.IsDisposed) return;
+                    if (!r.Ok)
+                    {
+                        box.Text = "没有解析出内容。\r\n\r\n本机未检测到可用的 PowerPoint / WPS。\r\n双击可用默认程序打开。";
+                        note.Text = " 无法解析（缺少 Office / WPS）";
+                        return;
+                    }
+                    box.Text = (r.Text ?? "").Replace("\n", "\r\n");
+                    note.Text = " 演示文稿 · 共 " + r.Slides + " 页 · 由 " + EngineName(r.Engine) + " 只读解析";
+                });
+            });
+        }
+
+        void ShowLegacySheet(string path)
+        {
+            var grid = MakeGrid();
+            var note = new Label { Dock = DockStyle.Bottom, Height = 22, ForeColor = Theme.P.SubtleText, Text = " 正在用本机 Excel / WPS 解析…" };
+            _host.Controls.Add(grid);
+            _host.Controls.Add(note);
+            int token = _legacyToken;
+            RunBackground(delegate(object _)
+            {
+                var r = LegacyOffice.ReadSheet(path, 500, 24);
+                Post(delegate
+                {
+                    if (token != _legacyToken || grid.IsDisposed) return;
+                    if (!r.Ok)
+                    {
+                        note.Text = " 无法解析（本机未检测到 Excel / WPS）";
+                        return;
+                    }
+                    FillGrid(grid, r.Rows, 24);
+                    note.Text = " 旧版表格 · " + r.Rows.Count + " 行 · 工作表 “" + r.SheetName + "” · 由 " + EngineName(r.Engine) + " 只读解析";
+                });
+            });
+        }
+
+        static string CsvColumnName(int i)
+        {
+            string s = "";
+            i++;
+            while (i > 0)
+            {
+                int m = (i - 1) % 26;
+                s = (char)('A' + m) + s;
+                i = (i - 1) / 26;
+            }
+            return s;
+        }
+
+        // ---------------- PDF ----------------
+        void ShowPdf(string path)
+        {
+            PdfPreview.Info info = PdfPreview.Read(path);
+            Image first = null;
+            double ratio = (info.WidthPt > 1 && info.HeightPt > 1) ? info.WidthPt / info.HeightPt : 0;
+            try { first = PdfPreview.TryShellThumbnail(path, 900, 1200, ratio); } catch { }
+
+            var host = new Panel { Dock = DockStyle.Fill, AutoScroll = true, Padding = new Padding(8) };
+            if (first != null)
+            {
+                var pb = new PictureBox { Image = first, SizeMode = PictureBoxSizeMode.Zoom, Dock = DockStyle.Fill };
+                host.Controls.Add(pb);
+            }
+            else
+            {
+                var stack = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false };
+                var title = new Label
+                {
+                    Text = string.IsNullOrEmpty(info.Title) ? Path.GetFileName(path) : info.Title,
+                    Font = new Font("Microsoft YaHei UI", 11f, FontStyle.Bold),
+                    AutoSize = true,
+                    ForeColor = Theme.P.Text,
+                    Margin = new Padding(0, 4, 0, 8)
+                };
+                stack.Controls.Add(title);
+                stack.Controls.Add(new Label { Text = "页数：" + (info.Pages > 0 ? info.Pages.ToString() : "未知"), AutoSize = true, ForeColor = Theme.P.Text, Margin = new Padding(0, 2, 0, 2) });
+                if (info.WidthPt > 1 && info.HeightPt > 1)
+                    stack.Controls.Add(new Label
+                    {
+                        Text = "页面尺寸：" + Math.Round(info.WidthPt) + " × " + Math.Round(info.HeightPt) + " pt（"
+                            + Math.Round(info.WidthPt / 72 * 25.4) + " × " + Math.Round(info.HeightPt / 72 * 25.4) + " mm）",
+                        AutoSize = true, ForeColor = Theme.P.Text, Margin = new Padding(0, 2, 0, 2)
+                    });
+                if (!string.IsNullOrEmpty(info.Producer))
+                    stack.Controls.Add(new Label { Text = "生成工具：" + info.Producer, AutoSize = true, ForeColor = Theme.P.SubtleText, Margin = new Padding(0, 2, 0, 2) });
+                if (info.Encrypted)
+                    stack.Controls.Add(new Label { Text = "该 PDF 已加密，需要密码才能显示内容", AutoSize = true, ForeColor = Color.FromArgb(200, 90, 90), Margin = new Padding(0, 6, 0, 2) });
+                stack.Controls.Add(new Label
+                {
+                    Text = "当前未内置 PDF 渲染引擎，这里显示文档信息。双击可用系统默认程序查看。",
+                    AutoSize = true, ForeColor = Theme.P.SubtleText, Margin = new Padding(0, 10, 0, 6)
+                });
+                var btn = new Button { Text = "用默认程序打开", Width = 150, Height = 30, Margin = new Padding(0, 4, 0, 0) };
+                btn.Click += delegate { Shell.Open(path); };
+                stack.Controls.Add(btn);
+                host.Controls.Add(stack);
+            }
+            var note = new Label
+            {
+                Dock = DockStyle.Bottom,
+                Height = 22,
+                ForeColor = Theme.P.SubtleText,
+                Text = " PDF · " + (info.Pages > 0 ? info.Pages + " 页" : "页数未知") + (first != null ? " · 首页由系统处理器渲染" : "")
+            };
+            host.DoubleClick += delegate { Shell.Open(path); };
+            _host.Controls.Add(host);
+            _host.Controls.Add(note);
+        }
+
+        void ShowArchive(string path)
+        {
+            var lv = new ListView { Dock = DockStyle.Fill, View = View.Details, FullRowSelect = true, BorderStyle = BorderStyle.None };
+            lv.Columns.Add("名称", 240);
+            lv.Columns.Add("大小", 90, HorizontalAlignment.Right);
+            lv.Columns.Add("压缩后", 90, HorizontalAlignment.Right);
+            lv.Columns.Add("修改时间", 130);
+            lv.BackColor = Theme.P.Surface;
+            lv.ForeColor = Theme.P.Text;
+            lv.DoubleClick += delegate
+            {
+                if (lv.SelectedItems.Count == 0) return;
+                string name = lv.SelectedItems[0].Text;
+                ExtractEntry(path, name);
+            };
+            try
+            {
+                using (var zip = ZipFile.OpenRead(path))
+                {
+                    foreach (var e in zip.Entries)
+                    {
+                        var it = new ListViewItem(e.FullName);
+                        it.SubItems.Add(Fmt.Size(e.Length));
+                        it.SubItems.Add(Fmt.Size(e.CompressedLength));
+                        it.SubItems.Add(Fmt.DateTime2(e.LastWriteTime.DateTime));
+                        lv.Items.Add(it);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                ShowHint("无法读取压缩包：" + ex.Message);
+                return;
+            }
+            var note = new Label { Dock = DockStyle.Bottom, Height = 22, Text = " 双击条目可解压到临时目录并用默认程序打开", ForeColor = Theme.P.SubtleText };
+            _host.Controls.Add(lv);
+            _host.Controls.Add(note);
+        }
+
+        void ExtractEntry(string archive, string entryName)
+        {
+            try
+            {
+                string temp = Path.Combine(Path.GetTempPath(), "AFM-EST-preview");
+                Directory.CreateDirectory(temp);
+                using (var zip = ZipFile.OpenRead(archive))
+                {
+                    var entry = zip.GetEntry(entryName);
+                    if (entry == null) return;
+                    string target = Path.Combine(temp, Path.GetFileName(entryName));
+                    entry.ExtractToFile(target, true);
+                    Shell.Open(target);
+                }
+            }
+            catch (Exception ex) { Msg.Error("解压条目失败：" + ex.Message); }
+        }
+
+        void ShowHex(string path)
+        {
+            var rtb = new RichTextBox
+            {
+                Dock = DockStyle.Fill,
+                ReadOnly = true,
+                BorderStyle = BorderStyle.None,
+                WordWrap = false,
+                Font = new Font("Consolas", 9f),
+                BackColor = Theme.P.Surface,
+                ForeColor = Theme.P.Text
+            };
+            try
+            {
+                byte[] buf;
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    int len = (int)Math.Min(8192, fs.Length);
+                    buf = new byte[len];
+                    fs.Read(buf, 0, len);
+                }
+                var sb = new StringBuilder();
+                for (int i = 0; i < buf.Length; i += 16)
+                {
+                    sb.Append(i.ToString("X8")).Append("  ");
+                    for (int j = 0; j < 16; j++)
+                    {
+                        if (i + j < buf.Length) sb.Append(buf[i + j].ToString("X2")).Append(' ');
+                        else sb.Append("   ");
+                        if (j == 7) sb.Append(' ');
+                    }
+                    sb.Append(" |");
+                    for (int j = 0; j < 16 && i + j < buf.Length; j++)
+                    {
+                        byte b = buf[i + j];
+                        sb.Append(b >= 32 && b < 127 ? (char)b : '.');
+                    }
+                    sb.Append("|\n");
+                }
+                rtb.Text = sb.ToString();
+            }
+            catch (Exception ex) { rtb.Text = "无法读取：" + ex.Message; }
+            var note = new Label { Dock = DockStyle.Bottom, Height = 22, Text = " 二进制预览（前 8 KB）", ForeColor = Theme.P.SubtleText };
+            _host.Controls.Add(rtb);
+            _host.Controls.Add(note);
+        }
+
+        public static void RenderMarkdown(RichTextBox rtb, string md)
+        {
+            rtb.Clear();
+            if (string.IsNullOrEmpty(md)) return;
+            bool inCode = false;
+            foreach (string rawLine in md.Replace("\r\n", "\n").Split('\n'))
+            {
+                string line = rawLine;
+                if (line.TrimStart().StartsWith("```"))
+                {
+                    inCode = !inCode;
+                    continue;
+                }
+                if (inCode)
+                {
+                    Append(rtb, line + "\n", new Font("Consolas", 9.5f), Theme.P.Text);
+                    continue;
+                }
+                if (line.StartsWith("#"))
+                {
+                    string t = line.TrimStart('#').Trim();
+                    Append(rtb, t + "\n", new Font("Microsoft YaHei UI", 11.5f, FontStyle.Bold), Theme.P.Text);
+                    continue;
+                }
+                if (line.StartsWith("- ") || line.StartsWith("* "))
+                {
+                    Append(rtb, "• " + line.Substring(2) + "\n", rtb.Font, Theme.P.Text);
+                    continue;
+                }
+                AppendInline(rtb, line + "\n");
+            }
+        }
+
+        static void Append(RichTextBox rtb, string text, Font font, Color color)
+        {
+            rtb.SelectionStart = rtb.TextLength;
+            rtb.SelectionLength = 0;
+            rtb.SelectionFont = font;
+            rtb.SelectionColor = color;
+            rtb.AppendText(text);
+        }
+
+        static void AppendInline(RichTextBox rtb, string line)
+        {
+            int i = 0;
+            while (i < line.Length)
+            {
+                int b = line.IndexOf("**", i, StringComparison.Ordinal);
+                int c = line.IndexOf("`", i, StringComparison.Ordinal);
+                int next = -1;
+                bool isBold = false;
+                if (b >= 0 && (c < 0 || b < c)) { next = b; isBold = true; }
+                else if (c >= 0) { next = c; isBold = false; }
+                if (next < 0)
+                {
+                    Append(rtb, line.Substring(i), rtb.Font, Theme.P.Text);
+                    return;
+                }
+                if (next > i) Append(rtb, line.Substring(i, next - i), rtb.Font, Theme.P.Text);
+                string marker = isBold ? "**" : "`";
+                int end = line.IndexOf(marker, next + marker.Length, StringComparison.Ordinal);
+                if (end < 0)
+                {
+                    Append(rtb, line.Substring(next), rtb.Font, Theme.P.Text);
+                    return;
+                }
+                string inner = line.Substring(next + marker.Length, end - next - marker.Length);
+                if (isBold) Append(rtb, inner, new Font(rtb.Font, FontStyle.Bold), Theme.P.Text);
+                else Append(rtb, inner, new Font("Consolas", 9.5f), Theme.P.Dark ? Color.FromArgb(160, 220, 255) : Color.FromArgb(150, 40, 90));
+                i = end + marker.Length;
+            }
+        }
+    }
+}

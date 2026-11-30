@@ -1,0 +1,10 @@
+﻿AFM-EST 硬件采样  2026-11-29 12:37:14
+CPU: 7.2%
+内存: 10.9%  10.5 GB / 95.8 GB
+GPU PDH 可用: True
+GPU 名称: OrayIddDriver Device / NVIDIA GeForce RTX 4080 SUPER
+GPU 占用: 11.1%
+显存: 574 MB / 32.0 GB  (1.8%)
+网络网卡: 以太网 2  192.168.3.134
+下载速率: 428 KB/s
+上传速率: 28.0 KB/s
