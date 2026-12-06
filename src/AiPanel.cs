@@ -542,6 +542,8 @@ namespace AfmEst
             _btnSend = new Button { Text = "发送", Width = 72, Height = 30, Anchor = AnchorStyles.Bottom | AnchorStyles.Right };
             _btnStop = new Button { Text = "停止", Width = 72, Height = 30, Enabled = false, Anchor = AnchorStyles.Bottom | AnchorStyles.Right };
             _input = new TextBox { Multiline = true, ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.FixedSingle, Font = new Font("Microsoft YaHei UI", 9.5f), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom };
+            var tipInput = new ToolTip();
+            tipInput.SetToolTip(_input, "也可以直接写指令，让程序干活：\r\n· 把 D:\\Music\\落日微醺 里的 *.m4a 转成 MP3\r\n· 把当前文件夹的图片转成 PNG\r\n· 把当前文件夹里的视频压缩成 zip\r\n识别到操作会先说明清楚，确认后再执行。");
 
             inputPanel.Controls.AddRange(new Control[] { _cbTemplate, _btnClearChat, _input, _btnSend, _btnStop });
             inputPanel.Resize += delegate
@@ -831,12 +833,66 @@ namespace AfmEst
             return list;
         }
 
+        // 自检时置 true：识别到操作后不再弹确认框（脚本验收用）
+        public static bool AutoConfirmCommand;
+
+        // 输入框里写的如果是"把某目录的 *.m4a 转成 MP3"这类本程序能直接做的事，就本机执行
+        // 返回 true 表示这句话已被当成操作处理（不再发给模型）
+        public bool TryRunCommand(string text)
+        {
+            var main = FindForm() as MainForm;
+            string dir = null;
+            List<string> sel = null;
+            if (main != null && main.ActivePane != null)
+            {
+                dir = main.ActivePane.CurrentPath;
+                try { sel = main.ActivePane.GetSelectedPaths(); } catch { }
+            }
+            var cmd = AiCommand.Parse(text, dir, sel);
+            if (cmd == null) return false;
+
+            var fontText = new Font("Microsoft YaHei UI", 9.5f);
+            Append("\r\n你  ·  " + DateTime.Now.ToString("HH:mm") + "\r\n", Theme.P.Accent, new Font("Microsoft YaHei UI", 9f, FontStyle.Bold), true);
+            Append(text, Theme.P.Text, fontText, true);
+            Append("程序  ·  这条按本机操作执行，不发给模型\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 9f, FontStyle.Bold), true);
+            _input.Clear();
+
+            string title = cmd.Title();
+            Append(title + "\r\n", Color.FromArgb(190, 110, 20), new Font("Microsoft YaHei UI", 9f), true);
+            if (!string.IsNullOrEmpty(cmd.Note))
+                Append(cmd.Note + "\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 9f), true);
+            if (cmd.Kind == "bad") return true;
+            if (cmd.Files.Count == 0)
+            {
+                Append("没找到匹配的文件，已停下（没有改动任何文件）。\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 9f), true);
+                return true;
+            }
+            bool confirmOk = AutoConfirmCommand || Msg.YesNo("识别到你让程序做这件事：\r\n\r\n" + title + "\r\n\r\n现在执行吗？");
+            if (!confirmOk)
+            {
+                Append("已取消，没有改动任何文件。\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 9f), true);
+                return true;
+            }
+
+            string result;
+            try { result = cmd.Run(this); }
+            catch (Exception ex) { result = "执行出错：" + ex.Message; }
+            if (result == null) result = "已取消，没有改动任何文件。";
+            Append(result + "\r\n", Theme.P.Text, new Font("Microsoft YaHei UI", 9.5f), true);
+            if (main != null && main.ActivePane != null) { try { main.ActivePane.Refresh2(); } catch { } }
+            return true;
+        }
+
         void Send()
         {
             if (_busy) return;
             string userText = _input.Text.Trim();
             string tpl = TemplatePrompt();
             if (userText.Length == 0 && _files.Count == 0) { Msg.Info("请输入问题，或先添加要分析的文件。"); return; }
+
+            // 让程序干活的指令（转格式 / 压缩 / 校验）：能解析就本机直接做，不麻烦模型
+            if (userText.Length > 0 && _files.Count == 0 && TryRunCommand(userText)) return;
+
             if (string.IsNullOrEmpty(AppConfig.Ai.Model))
             {
                 Msg.Info("尚未选择模型。请先打开“AI 配置”，获取并选择本地模型。");

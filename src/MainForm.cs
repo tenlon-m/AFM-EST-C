@@ -49,6 +49,8 @@ namespace AfmEst
         public string HelpShotPath;    // --helpshot：把帮助窗口渲染成 png（核对排版/搜索）
         public string HelpShotKeyword; // 可选：帮助窗口里预先输入的关键字
         public bool StatusTargetTest;  // --statustarget：验证状态栏“操作目标”显示与点击切换
+        public string AiCmdText;       // --aicmd "句子"：检查 AI 输入框能否把这句话识别成本机操作
+        public bool AiCmdRun;          // 配合 --aicmd：真的执行一遍（无进度弹窗）
     public int AiTplIndex = -1;    // --ai-tpl <索引> [文件] [问题]：用模板提问一次
     public string AiTplFile;
     public string AiTplQuestion;
@@ -2986,7 +2988,8 @@ namespace AfmEst
                 if (DiffPaths != null && DiffPaths.Count > 0) { ShowToolPanel(_tabDiff); _diff.SetFiles(DiffPaths); }
                 if (!string.IsNullOrEmpty(HelpShotPath)) RunHelpShot(HelpShotPath, HelpShotKeyword);
                 if (StatusTargetTest) RunStatusTargetTest();
-                if (!string.IsNullOrEmpty(AskText)) { ShowToolPanel(_tabAi); _ai.Ask(AskText); }
+                if (!string.IsNullOrEmpty(AiCmdText)) RunAiCmdTest();
+                if (!string.IsNullOrEmpty(AskText)) { ShowToolPanel(_tabAi); string _ask = AskText; BeginInvoke(new Action(delegate { _ai.Ask(_ask); })); }
                 if (!string.IsNullOrEmpty(ToggleAfterShow))
                 {
                     if (ToggleAfterShow.IndexOf("panel", StringComparison.OrdinalIgnoreCase) >= 0) ToggleFunctionPanel();
@@ -3383,6 +3386,38 @@ namespace AfmEst
                 f.Close();
             }
             catch (Exception ex) { Log.Warn("帮助窗口渲染失败: " + ex.Message); }
+        }
+
+        void RunAiCmdTest()
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                var cmd = AiCommand.Parse(AiCmdText, LeftPane.CurrentPath, null);
+                sb.AppendLine("AI 指令解析自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                sb.AppendLine("输入: " + AiCmdText);
+                if (cmd == null)
+                {
+                    sb.AppendLine("结果: 未识别为指令 → 当普通提问交给模型");
+                }
+                else
+                {
+                    sb.AppendLine("类型: " + cmd.Kind);
+                    sb.AppendLine("目录: " + cmd.Dir + (cmd.DirFromPrompt ? "  （来自原话）" : "  （当前窗格）"));
+                    sb.AppendLine("匹配: " + (cmd.Pattern ?? "全部") + "，共 " + cmd.Files.Count + " 个文件");
+                    sb.AppendLine("说明: " + cmd.Title());
+                    if (!string.IsNullOrEmpty(cmd.Note)) sb.AppendLine("提醒: " + cmd.Note);
+                    foreach (string f in cmd.Files.Take(5)) sb.AppendLine("  · " + f);
+                    if (AiCmdRun)
+                    {
+                        TaskProgressForm.AutoRun = true;
+                        string r = cmd.Run(this);
+                        sb.AppendLine("执行: " + (r ?? "已取消"));
+                    }
+                }
+            }
+            catch (Exception ex) { sb.AppendLine("[异常] " + ex.Message); }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "aicmd.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
         }
 
         void RunStatusTargetTest()

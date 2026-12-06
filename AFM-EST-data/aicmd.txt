@@ -1,0 +1,9 @@
+﻿AI 指令解析自检  2026-12-06 19:19:30
+输入: 把 C:\Users\Administrator\AppData\Local\Temp\aicmdtest 里的 *.m4a 转成 MP3
+类型: media
+目录: C:\Users\Administrator\AppData\Local\Temp\aicmdtest  （来自原话）
+匹配: *.m4a，共 2 个文件
+说明: 把 C:\Users\Administrator\AppData\Local\Temp\aicmdtest 里的 *.m4a（2 个）转成 MP3，输出到各自所在目录，文件名不变、只换扩展名 .mp3。
+  · C:\Users\Administrator\AppData\Local\Temp\aicmdtest\落日微醺 - 黄昏（纵然青丝如霜黄花飘落）.m4a
+  · C:\Users\Administrator\AppData\Local\Temp\aicmdtest\落日微醺 - 蓝眼泪（女声微醺版）.m4a
+执行: 转换完成 2 / 2。输出示例：C:\Users\Administrator\AppData\Local\Temp\aicmdtest\落日微醺 - 黄昏（纵然青丝如霜黄花飘落）.mp3

@@ -986,7 +986,7 @@ namespace AfmEst
             _iInfo.Text = "完成 " + done + " / " + files.Count + (errors.Length > 0 ? "  错误：" + errors.ToString().Replace("\r\n", " ") : "");
         }
 
-        static void SaveImage(Image img, string path, string format, int quality)
+        public static void SaveImage(Image img, string path, string format, int quality)
         {
             switch (format)
             {

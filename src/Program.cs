@@ -72,6 +72,14 @@ namespace AfmEst
                 if (args.Any(a => string.Equals(a, "--statustarget", StringComparison.OrdinalIgnoreCase))) form.StatusTargetTest = true;
                 for (int i = 0; i < args.Length - 1; i++)
                 {
+                    if (string.Equals(args[i], "--aicmd", StringComparison.OrdinalIgnoreCase))
+                    {
+                        form.AiCmdText = args[i + 1];
+                        if (args.Any(a => string.Equals(a, "--run", StringComparison.OrdinalIgnoreCase))) form.AiCmdRun = true;
+                    }
+                }
+                for (int i = 0; i < args.Length - 1; i++)
+                {
                     if (string.Equals(args[i], "--helpshot", StringComparison.OrdinalIgnoreCase))
                     {
                         form.HelpShotPath = args[i + 1];
@@ -129,6 +137,13 @@ namespace AfmEst
                     if (string.Equals(args[i], "--crumbshot", StringComparison.OrdinalIgnoreCase)) form.CrumbShotPath = args[i + 1];
                     if (string.Equals(args[i], "--crumbedit", StringComparison.OrdinalIgnoreCase)) form.CrumbEditShot = args[i + 1];
                     if (string.Equals(args[i], "--ask", StringComparison.OrdinalIgnoreCase)) form.AskText = args[i + 1];
+                    if (string.Equals(args[i], "--aicmd-ui", StringComparison.OrdinalIgnoreCase))
+                    {
+                        // 直接把这句话写进 AI 对话框并发出去，确认框自动通过（截图/自检用）
+                        AiPanel.AutoConfirmCommand = true;
+                        TaskProgressForm.AutoRun = true;
+                        form.AskText = args[i + 1];
+                    }
                     if (string.Equals(args[i], "--dialog", StringComparison.OrdinalIgnoreCase)) form.DialogToShow = args[i + 1];
                     if (string.Equals(args[i], "--toggle", StringComparison.OrdinalIgnoreCase)) form.ToggleAfterShow = args[i + 1];
                     if (string.Equals(args[i], "--xfer", StringComparison.OrdinalIgnoreCase) && i + 2 < args.Length)
