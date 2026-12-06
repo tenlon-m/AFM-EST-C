@@ -35,11 +35,14 @@ namespace AfmEst
                 return SortSelfTest.Run();
             if (args.Any(a => a.StartsWith("--enctest", StringComparison.OrdinalIgnoreCase)))
                 return EncSelfTest.Run(args);
+            if (args.Any(a => string.Equals(a, "--crtest", StringComparison.OrdinalIgnoreCase)))
+                return CrumbSelfTest.Run(args);
 
             try
             {
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
+                PreviewPanel.InstallWheelRouter();     // 鼠标停在图片预览上时，滚轮滚图片而不是滚列表
                 Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
                 Application.ThreadException += delegate (object s, System.Threading.ThreadExceptionEventArgs e)
                 {
@@ -60,20 +63,58 @@ namespace AfmEst
                 string first = args.FirstOrDefault(a => !a.StartsWith("-") && (Directory.Exists(a) || File.Exists(a)));
                 if (!string.IsNullOrEmpty(first)) form.StartPath = first;
                 if (args.Any(a => string.Equals(a, "--devtest", StringComparison.OrdinalIgnoreCase))) form.DevTest = true;
+                if (args.Any(a => string.Equals(a, "--aitune", StringComparison.OrdinalIgnoreCase))) form.AiTuneTest = true;
+                if (args.Any(a => string.Equals(a, "--ffmpeg", StringComparison.OrdinalIgnoreCase))) form.FfmpegTest = true;
+                if (args.Any(a => string.Equals(a, "--navrefresh", StringComparison.OrdinalIgnoreCase))) form.NavRefreshTest = true;
+                if (args.Any(a => string.Equals(a, "--aihint", StringComparison.OrdinalIgnoreCase))) form.AiHintTest = true;
+                if (args.Any(a => string.Equals(a, "--toolstest", StringComparison.OrdinalIgnoreCase))) form.ToolsTest = true;
                 for (int i = 0; i < args.Length - 1; i++)
                 {
                     if (string.Equals(args[i], "--tab", StringComparison.OrdinalIgnoreCase)) form.TabToShow = args[i + 1];
                     if (string.Equals(args[i], "--preview", StringComparison.OrdinalIgnoreCase)) form.PreviewPath = args[i + 1];
+                    if (string.Equals(args[i], "--imgzoom", StringComparison.OrdinalIgnoreCase)) form.ImgZoomPath = args[i + 1];
+                    if (string.Equals(args[i], "--imgwheel", StringComparison.OrdinalIgnoreCase)) form.ImgWheelPath = args[i + 1];
                     if (string.Equals(args[i], "--select", StringComparison.OrdinalIgnoreCase)) form.SelectAfterShow = args[i + 1];
-                    if (string.Equals(args[i], "--navsync", StringComparison.OrdinalIgnoreCase)) form.NavSyncPath = args[i + 1];
+                    if (string.Equals(args[i], "--navsync", StringComparison.OrdinalIgnoreCase)) { form.NavSyncPath = args[i + 1]; form.NavSyncDebug = true; }
                     if (string.Equals(args[i], "--filemenu", StringComparison.OrdinalIgnoreCase)) form.FileMenuPath = args[i + 1];
                     if (string.Equals(args[i], "--livesync", StringComparison.OrdinalIgnoreCase)) form.LiveSyncPath = args[i + 1];
+                    if (string.Equals(args[i], "--navtest", StringComparison.OrdinalIgnoreCase)) form.NavTestPath = args[i + 1];
+                    if (string.Equals(args[i], "--navhold", StringComparison.OrdinalIgnoreCase)) form.NavHoldPath = args[i + 1];
+                    if (string.Equals(args[i], "--videopreview", StringComparison.OrdinalIgnoreCase)) form.VideoPreviewPath = args[i + 1];
+                    if (string.Equals(args[i], "--videoplay", StringComparison.OrdinalIgnoreCase)) form.VideoPlayPath = args[i + 1];
+                    if (string.Equals(args[i], "--videoplayearly", StringComparison.OrdinalIgnoreCase)) { form.VideoPlayPath = args[i + 1]; form.VideoPlayEarly = true; }
+                    if (string.Equals(args[i], "--convert", StringComparison.OrdinalIgnoreCase) && i + 2 < args.Length)
+                    {
+                        form.ConvertPath = args[i + 1];
+                        form.ConvertTarget = args[i + 2];
+                        if (i + 3 < args.Length && !args[i + 3].StartsWith("--") && Directory.Exists(args[i + 3])) form.ConvertOutDir = args[i + 3];
+                    }
+                    if (string.Equals(args[i], "--convui", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+                    {
+                        form.ConvUiPath = args[i + 1];
+                        if (i + 2 < args.Length && !args[i + 2].StartsWith("--")) form.ConvUiTarget = args[i + 2];
+                    }
                     if (string.Equals(args[i], "--ai-ui", StringComparison.OrdinalIgnoreCase)) form.AiUiQuestion = args[i + 1];
+                    if (string.Equals(args[i], "--ai-img", StringComparison.OrdinalIgnoreCase))
+                    {
+                        form.AiImgPath = args[i + 1];
+                        if (i + 2 < args.Length && !args[i + 2].StartsWith("--")) form.AiImgQuestion = args[i + 2];
+                    }
+                    if (string.Equals(args[i], "--ai-tpl", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int idx;
+                        if (int.TryParse(args[i + 1], out idx)) form.AiTplIndex = idx;
+                        if (i + 2 < args.Length && !args[i + 2].StartsWith("--")) form.AiTplFile = args[i + 2];
+                        if (i + 3 < args.Length && !args[i + 3].StartsWith("--")) form.AiTplQuestion = args[i + 3];
+                    }
                     if (string.Equals(args[i], "--pastetest", StringComparison.OrdinalIgnoreCase)) form.PasteTestPath = args[i + 1];
                     if (string.Equals(args[i], "--audittest", StringComparison.OrdinalIgnoreCase)) form.AuditTestPath = args[i + 1];
                     if (string.Equals(args[i], "--left", StringComparison.OrdinalIgnoreCase)) form.LeftStartPath = args[i + 1];
                     if (string.Equals(args[i], "--right", StringComparison.OrdinalIgnoreCase)) form.RightStartPath = args[i + 1];
                     if (string.Equals(args[i], "--navmenu", StringComparison.OrdinalIgnoreCase)) form.NavMenuFor = args[i + 1];
+                    if (string.Equals(args[i], "--crumbmenu", StringComparison.OrdinalIgnoreCase)) form.CrumbMenuPath = args[i + 1];
+                    if (string.Equals(args[i], "--crumbshot", StringComparison.OrdinalIgnoreCase)) form.CrumbShotPath = args[i + 1];
+                    if (string.Equals(args[i], "--crumbedit", StringComparison.OrdinalIgnoreCase)) form.CrumbEditShot = args[i + 1];
                     if (string.Equals(args[i], "--ask", StringComparison.OrdinalIgnoreCase)) form.AskText = args[i + 1];
                     if (string.Equals(args[i], "--dialog", StringComparison.OrdinalIgnoreCase)) form.DialogToShow = args[i + 1];
                     if (string.Equals(args[i], "--toggle", StringComparison.OrdinalIgnoreCase)) form.ToggleAfterShow = args[i + 1];
@@ -178,7 +219,7 @@ namespace AfmEst
                 if (string.IsNullOrEmpty(cfg.Model) && models.Count > 0) cfg.Model = models[0].Id;
                 sb.AppendLine("模型: " + cfg.Model);
 
-                string context = AiContext.Build(files);
+                string context = AiContext.Build(files, 0);
                 sb.AppendLine("上下文长度: " + context.Length + " 字符");
                 var msgs = new List<ChatMessage>();
                 msgs.Add(new ChatMessage("system", cfg.SystemPrompt));

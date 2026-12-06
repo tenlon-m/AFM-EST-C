@@ -56,6 +56,17 @@ namespace AfmEst
         public Action<TaskProgressForm> Work;
         Exception _error;
         bool _done;
+        // 自检时置 true：不弹窗，Work 直接在当前线程跑完，便于脚本验证整条流程
+        public static bool AutoRun;
+        public void Run(Control owner)
+        {
+            if (AutoRun)
+            {
+                if (Work != null) Work(this);
+                return;
+            }
+            ShowDialog(owner);
+        }
 
         public TaskProgressForm(string title)
         {

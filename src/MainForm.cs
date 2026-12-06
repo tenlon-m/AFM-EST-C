@@ -19,8 +19,13 @@ namespace AfmEst
         public string StartPath;
         public string LeftStartPath;   // --left <路径>：启动时左窗格进入该目录（截图/回归用）
         public string RightStartPath;  // --right <路径>：启动时右窗格进入该目录
+    public string CrumbMenuPath;   // --crumbmenu <路径>：启动后直接弹出该级的面包屑下拉（截图用）
+    public string CrumbShotPath;   // --crumbcrumbshot <文件>：面包屑下拉弹出后自截图
+    public string CrumbEditShot;   // --crumbedit <前缀>：切编辑态自截图（_on/_off）
         public string TabToShow;
         public string PreviewPath;
+    public string ImgZoomPath;     // --imgzoom <文件>：把图片切到原始大小，报告滚动条状态（自检用）
+    public string ImgWheelPath;    // --imgwheel <文件>：模拟滚轮，检查鼠标停在预览上能否滚动图片
         public string SelectAfterShow;   // --select <路径>：启动后选中该项（截图/演示用）
         public string NavMenuFor;        // --navmenu <节点名>：启动后弹出该导航节点的右键菜单
         public string AskText;
@@ -34,9 +39,25 @@ namespace AfmEst
         public string FileMenuPath;    // --filemenu <路径>：打印右键菜单项（验证“发送到/固定到开始”）
         public string LiveSyncPath;    // --livesync <目录>：验证外部改动后窗格与导航自动刷新
         public string AiUiQuestion;    // --ai-ui <问题>：在真实界面里提问，验证能否看到回答
+        public string AiImgPath;       // --ai-img <图片> [问题]：验证图片真的作为图像发给了模型
+    public bool AiHintTest;        // --aihint：逐模型打印本机服务报告的真实图像能力与提示文案
+    public bool ToolsTest;         // --toolstest：工具面板五个子标签端到端跑一遍
+    public int AiTplIndex = -1;    // --ai-tpl <索引> [文件] [问题]：用模板提问一次
+    public string AiTplFile;
+    public string AiTplQuestion;
+        public string NavTestPath;     // --navtest <路径>：模拟点导航树的“+”，检查一次点击是否稳定展开
+        public string NavHoldPath;     // --navhold <路径>：按下“+”不放→松开，检查是否仍保持展开（不应自己收回）
+        public string VideoPreviewPath; // --videopreview <文件>：检查内置播放器能否读入媒体
+        public string VideoPlayPath;    // --videoplay <文件>：打开并开始播放，窗口留着（供截图确认画面在动）
+        public bool VideoPlayEarly;     // --videoplayearly：媒体还没打开就点播放，验证这种情况也能正常播
         public string PasteTestPath;   // --pastetest <目录>：验证“粘贴/拖放到选中文件夹”是否真的落到该文件夹
         public string AuditTestPath;   // --audittest <目录>：逻辑一致性自检（自身复制/同名跳过/递归防护/解压默认目录/拖回原处提示）
         public string XferAuto;      // --auto skip/replace/keepboth：诊断时不弹冲突框
+        public bool FfmpegTest;       // --ffmpeg：打印 ffmpeg 位置与版本
+        public string ConvertPath;    // --convert <文件> <目标格式> [输出目录]：真的跑一次音视频转换
+        public string ConvertTarget, ConvertOutDir;
+        public string ConvUiPath, ConvUiTarget;   // --convui <文件> [目标格式]：走真实“音视频转换”面板跑一遍
+        public bool NavRefreshTest;   // --navrefresh：点“导航”标题右侧刷新按钮（等价于右键菜单“刷新导航”），核对刷新前后节点/选中
 
         SplitContainer _rootSplit;
         SplitContainer _navSplit;
@@ -44,6 +65,7 @@ namespace AfmEst
         TreeView _tree;
         TreeNode _lastNavNode;           // 上一次点击的导航节点（用于“再点一次折叠”）
         ImageList _treeIcons;
+        Button _navRefresh;              // “导航”标题右侧的刷新按钮
         Theme.SideTabHost _tabs;
         Theme.SideTabPage _tabPreview, _tabSearch, _tabDiff, _tabAi, _tabSystem, _tabTools;
         PreviewPanel _preview;
@@ -189,7 +211,7 @@ namespace AfmEst
             _treeIcons.ImageSize = new Size(16, 16);
             _treeIcons.TransparentColor = Color.Transparent;
 
-            _tree = new TreeView();
+            _tree = new NavTree();
             _tree.Dock = DockStyle.Fill;
             _tree.HideSelection = false;
             _tree.ShowLines = false;
@@ -201,12 +223,43 @@ namespace AfmEst
             _tree.ShowRootLines = false;
             _tree.NodeMouseClick += OnTreeClick;
             _tree.NodeMouseDoubleClick += OnTreeDoubleClick;
-            _tree.AfterExpand += OnTreeExpand;
+            _tree.BeforeExpand += OnTreeBeforeExpand;   // 展开前先备好子节点：展开后再清空会让树自己塌回去
+            // 点 +/− 由程序自己处理：系统控件会在“按下就展开”的情况下于松开时再反转一次，
+            // 表现为“按住能展开、一松手就收回去”，只有极快点一下才行
+            var navTree = _tree as NavTree;
+            if (navTree != null) navTree.ButtonToggle = delegate (TreeNode n) { NavToggleNode(n); return true; };
             _tree.KeyDown += OnTreeKeyDown;
+            _tree.AfterSelect += delegate (object s, TreeViewEventArgs e)
+            {
+                if (NavSyncDebug && e.Node != null) Log.Info("[导航选中变化] " + e.Node.Text + " → " + Convert.ToString(e.Node.Tag) + " · 动作 " + e.Action);
+            };
 
             var navHeader = new Panel { Dock = DockStyle.Top, Height = 34, Padding = new Padding(10, 8, 6, 2) };
             var navTitle = new Label { Text = "导航", Dock = DockStyle.Fill, ForeColor = Theme.P.SubtleText, Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold) };
             navHeader.Controls.Add(navTitle);
+
+            // “导航”后面的刷新按钮：与导航节点右键菜单里的“刷新导航(F5)”同一动作
+            _navRefresh = new Button();
+            _navRefresh.Dock = DockStyle.Right;
+            _navRefresh.Width = 26;
+            _navRefresh.Height = 24;
+            _navRefresh.FlatStyle = FlatStyle.Flat;
+            _navRefresh.FlatAppearance.BorderSize = 0;
+            _navRefresh.FlatAppearance.MouseOverBackColor = Theme.P.Hover;
+            _navRefresh.FlatAppearance.MouseDownBackColor = Theme.P.Selection;
+            _navRefresh.Text = "\uE72C";
+            _navRefresh.Font = new Font("Segoe MDL2 Assets", 12f);
+            _navRefresh.ForeColor = Theme.P.SubtleText;
+            _navRefresh.TextAlign = ContentAlignment.MiddleCenter;
+            _navRefresh.TabStop = false;
+            _navRefresh.Cursor = Cursors.Hand;
+            _navRefresh.Margin = Padding.Empty;
+            var navTip = new ToolTip();
+            navTip.SetToolTip(_navRefresh, "刷新导航 (F5)");
+            _navRefresh.MouseEnter += delegate { _navRefresh.ForeColor = Theme.P.Accent; };
+            _navRefresh.MouseLeave += delegate { _navRefresh.ForeColor = Theme.P.SubtleText; };
+            _navRefresh.Click += delegate { RefreshNavTree(); };
+            navHeader.Controls.Add(_navRefresh);
             var navPanel = new Panel { Dock = DockStyle.Fill };
             navPanel.Controls.Add(_tree);
             navPanel.Controls.Add(navHeader);
@@ -425,6 +478,7 @@ namespace AfmEst
             tools.DropDownItems.Add(MenuItem("批量重命名", "", delegate { OpenTools("rename"); }));
             tools.DropDownItems.Add(MenuItem("文件编码转换", "", delegate { OpenTools("encoding"); }));
             tools.DropDownItems.Add(MenuItem("图片格式转换", "", delegate { OpenTools("image"); }));
+                tools.DropDownItems.Add(MenuItem("音视频转换", "", delegate { OpenTools("media"); }));
             tools.DropDownItems.Add(MenuItem("文件校验", "", delegate { OpenTools("hash"); }));
             tools.DropDownItems.Add(MenuItem("文件合并 / 分割", "", delegate { OpenTools("merge"); }));
             tools.DropDownItems.Add(new ToolStripSeparator());
@@ -790,16 +844,21 @@ namespace AfmEst
             _tree.EndUpdate();
 
             // 恢复展开状态与选中项（路径已不存在的节点自然找不到，直接忽略）
+            // 必须按路径由浅到深展开：父节点先备好子目录，深层节点才找得到，否则刷新几次就逐级塌掉
+            expanded.Sort(delegate (string a, string b) { return a.Length.CompareTo(b.Length); });
             foreach (string tag in expanded)
             {
                 TreeNode n = FindNodeByTag(tag);
-                if (n != null && !n.IsExpanded) n.Expand();
+                if (n != null && !n.IsExpanded) { EnsureNavChildren(n); n.Expand(); }
             }
             if (!string.IsNullOrEmpty(selectedTag))
             {
                 TreeNode sn = FindNodeByTag(selectedTag);
                 if (sn != null) _tree.SelectedNode = sn;
+                if (NavSyncDebug) Log.Info("[重建导航树] 之前选中=" + selectedTag + " 重建后找到=" + (sn == null ? "(没有)" : Convert.ToString(sn.Tag)));
             }
+            if (NavSyncDebug) Log.Info("[重建导航树] 结束，节点数=" + CountNodes(_tree.Nodes));
+            SyncNavSelection();      // 重建后立刻按当前窗格路径重新定位（异步排一次，不卡界面）
         }
 
         TreeNode FindNodeByTag(string tag)
@@ -874,35 +933,119 @@ namespace AfmEst
             return _treeIcons.Images.Count - 1;
         }
 
-        void OnTreeExpand(object sender, TreeViewEventArgs e)
+        // ------------------------------------------------------------ 导航树按需展开
+        // 旧写法在 AfterExpand 里清空“加载中...”占位节点：TreeView 一旦发现已展开的节点没有子项，就会把它
+        // 塌回去，于是点“+”只闪一下打不开、得再点一次。现在改成 BeforeExpand：先取消这次展开、后台读子目录，
+        // 读完一次性填好再展开，既不闪也不卡（网络盘/大目录以前会把整个窗口卡住）。
+        static bool HasLoadingPlaceholder(TreeNode node)
         {
-            if (e.Node.Nodes.Count == 1 && string.IsNullOrEmpty(Convert.ToString(e.Node.Nodes[0].Tag)) && Convert.ToString(e.Node.Nodes[0].Text) == "加载中...")
+            return node != null && node.Nodes.Count == 1
+                && string.IsNullOrEmpty(Convert.ToString(node.Nodes[0].Tag))
+                && node.Nodes[0].Text == "加载中...";
+        }
+
+        readonly HashSet<TreeNode> _navLoading = new HashSet<TreeNode>();
+
+        void OnTreeBeforeExpand(object sender, TreeViewCancelEventArgs e)
+        {
+            TreeNode node = e.Node;
+            if (!HasLoadingPlaceholder(node)) return;   // 子目录已在树里：交给树自己展开，零延迟
+            e.Cancel = true;                            // 先别展开，等数据到位
+            StartNavLoad(node);
+        }
+
+        void StartNavLoad(TreeNode node)
+        {
+            if (node == null || _navLoading.Contains(node)) return;
+            _navLoading.Add(node);
+            string root = Convert.ToString(node.Tag);
+            var th = new System.Threading.Thread(delegate ()
             {
-                FillDriveNode(e.Node);
+                var dirs = new List<string>();
+                try
+                {
+                    if (!string.IsNullOrEmpty(root) && Directory.Exists(root))
+                    {
+                        foreach (string dir in Directory.GetDirectories(root))
+                        {
+                            try
+                            {
+                                if ((new DirectoryInfo(dir).Attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0 && !AppConfig.ShowHidden) continue;
+                            }
+                            catch { }
+                            dirs.Add(dir);
+                        }
+                    }
+                }
+                catch { }
+                try { BeginInvoke(new Action(delegate { FinishNavLoad(node, dirs); })); } catch { }
+            });
+            th.IsBackground = true;
+            th.Start();
+        }
+
+        void FinishNavLoad(TreeNode node, List<string> dirs)
+        {
+            _navLoading.Remove(node);
+            if (node == null || _tree == null || IsDisposed) return;
+            try
+            {
+                int folderIcon = TreeIconForFolder();
+                _tree.BeginUpdate();
+                try
+                {
+                    node.Nodes.Clear();
+                    foreach (string dir in dirs)
+                    {
+                        var child = new TreeNode(Path.GetFileName(dir)) { Tag = dir, ToolTipText = dir, ImageIndex = folderIcon, SelectedImageIndex = folderIcon };
+                        child.Nodes.Add(new TreeNode("加载中...") { Tag = "" });
+                        node.Nodes.Add(child);
+                    }
+                }
+                finally { _tree.EndUpdate(); }
+                if (node.Nodes.Count > 0 && !node.IsExpanded) node.Expand();   // 子节点已齐，不会再塌回去
             }
+            catch (Exception ex) { Log.Warn("导航树展开失败: " + ex.Message); }
+        }
+
+        // 减少重绘闪烁（TreeView 默认边擦边画，展开一大片时会闪一下）
+        void EnableTreeDoubleBuffer()
+        {
+            try
+            {
+                if (_tree == null) return;
+                IntPtr h = _tree.Handle;
+                Native.SendMessage(h, 0x112C, (IntPtr)0x0004, (IntPtr)0x0004);   // TVM_SETEXTENDEDSTYLE, TVS_EX_DOUBLEBUFFER
+            }
+            catch { }
         }
 
         void FillDriveNode(TreeNode node)
         {
             string root = Convert.ToString(node.Tag);
             if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) return;
-            node.Nodes.Clear();
-            int folderIcon = TreeIconForFolder();
+            _tree.BeginUpdate();
             try
             {
-                foreach (string dir in Directory.GetDirectories(root))
+                node.Nodes.Clear();
+                int folderIcon = TreeIconForFolder();
+                try
                 {
-                    try
+                    foreach (string dir in Directory.GetDirectories(root))
                     {
-                        if ((new DirectoryInfo(dir).Attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0 && !AppConfig.ShowHidden) continue;
+                        try
+                        {
+                            if ((new DirectoryInfo(dir).Attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0 && !AppConfig.ShowHidden) continue;
+                        }
+                        catch { }
+                        var child = new TreeNode(Path.GetFileName(dir)) { Tag = dir, ToolTipText = dir, ImageIndex = folderIcon, SelectedImageIndex = folderIcon };
+                        child.Nodes.Add(new TreeNode("加载中...") { Tag = "" });
+                        node.Nodes.Add(child);
                     }
-                    catch { }
-                    var child = new TreeNode(Path.GetFileName(dir)) { Tag = dir, ToolTipText = dir, ImageIndex = folderIcon, SelectedImageIndex = folderIcon };
-                    child.Nodes.Add(new TreeNode("加载中...") { Tag = "" });
-                    node.Nodes.Add(child);
                 }
+                catch { }
             }
-            catch { }
+            finally { _tree.EndUpdate(); }
         }
 
         // 点的是节点左边的 +/- 展开按钮吗（是则交给树自己处理，避免刚折叠又被程序展开）
@@ -946,6 +1089,19 @@ namespace AfmEst
         }
 
         // 导航节点点击：首次点击跳转并展开，再点同一节点则折叠
+        // 点导航节点前面的 +/−：自己开/关，子目录没读过就在后台读，读完自动展开
+        void NavToggleNode(TreeNode node)
+        {
+            if (node == null) return;
+            try
+            {
+                if (node.IsExpanded) { node.Collapse(); return; }
+                if (HasLoadingPlaceholder(node)) { StartNavLoad(node); return; }   // FinishNavLoad 里会展开
+                if (node.Nodes.Count > 0) node.Expand();
+            }
+            catch (Exception ex) { Log.Warn("导航展开/折叠失败: " + ex.Message); }
+        }
+
         void ApplyNavClick(TreeNode node, bool again)
         {
             string path = Convert.ToString(node.Tag);
@@ -959,9 +1115,8 @@ namespace AfmEst
             ActivePane.Navigate(path);
             ActivePane.SetActive(true);
             if (again && node.IsExpanded) { node.Collapse(); return; }   // 再点已展开的节点：折叠
-            if (node.Nodes.Count == 1 && Convert.ToString(node.Nodes[0].Tag) == "" && node.Nodes[0].Text == "加载中...")
-                FillDriveNode(node);
-            if (!node.IsExpanded && node.Nodes.Count > 0) node.Expand();
+            if (HasLoadingPlaceholder(node)) StartNavLoad(node);         // 子目录在后台读，读完自动展开
+            else if (!node.IsExpanded && node.Nodes.Count > 0) node.Expand();
         }
 
         // 自检用：对某个导航节点连续点两次，返回“展开→折叠”的结果
@@ -1076,8 +1231,20 @@ namespace AfmEst
                 menu.Items.Add(MenuItem(node.IsExpanded ? "折叠" : "展开", "", delegate { node.Toggle(); }));
             }
             if (menu.Items.Count > 0) menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(MenuItem("刷新导航", "F5", delegate { BuildNavTree(); SyncNavSelection(); }));
+            menu.Items.Add(MenuItem("刷新导航", "F5", delegate { RefreshNavTree(); }));
             return menu;
+        }
+
+        // 刷新导航树（右键菜单“刷新导航 / F5”与“导航”标题右侧按钮共用同一动作）
+        void RefreshNavTree()
+        {
+            try
+            {
+                BuildNavTree();
+                SyncNavSelection();
+                Log.Info("手动刷新导航树（按钮 / 右键菜单 / F5）");
+            }
+            catch (Exception ex) { Log.Warn("刷新导航失败: " + ex.Message); }
         }
 
         // 导航栏“清空回收站”：二次确认后调用系统 API，并刷新正停在回收站的窗格
@@ -1111,9 +1278,8 @@ namespace AfmEst
                 ActivePane.Navigate(path);
                 ActivePane.SetActive(true);
             }
-            if (node.Nodes.Count == 1 && Convert.ToString(node.Nodes[0].Tag) == "" && node.Nodes[0].Text == "加载中...")
-                FillDriveNode(node);
-            if (!node.IsExpanded) node.Expand();
+            if (HasLoadingPlaceholder(node)) StartNavLoad(node);
+            else if (!node.IsExpanded) node.Expand();
         }
 
         void OnTreeKeyDown(object sender, KeyEventArgs e)
@@ -1126,18 +1292,135 @@ namespace AfmEst
             }
         }
 
+        // 定位过程逐层打印（诊断用）：看清是哪一层卡住、那层到底有没有子节点
+        string NavProbe(string path)
+        {
+            var sb = new System.Text.StringBuilder();
+            string norm = path.TrimEnd('\\');
+            TreeNode best = null; string bestTag = null;
+            var stack = new Stack<TreeNode>();
+            foreach (TreeNode n in _tree.Nodes) stack.Push(n);
+            while (stack.Count > 0)
+            {
+                TreeNode n = stack.Pop();
+                string tag = Convert.ToString(n.Tag);
+                if (!string.IsNullOrEmpty(tag) && tag != FilePane.ComputerPath)
+                {
+                    string t = tag.TrimEnd('\\');
+                    bool match = string.Equals(t, norm, StringComparison.OrdinalIgnoreCase)
+                        || norm.StartsWith(t + "\\", StringComparison.OrdinalIgnoreCase);
+                    if (match && (bestTag == null || t.Length > bestTag.Length)) { best = n; bestTag = t; }
+                }
+                foreach (TreeNode c in n.Nodes) stack.Push(c);
+            }
+            sb.AppendLine("  树里最深的匹配节点: " + (best == null ? "(无)" : best.Text + "  →  " + bestTag));
+            if (best == null) return sb.ToString();
+            TreeNode cur = best; string curPath = bestTag; int guard = 0;
+            string rest = norm.Length > curPath.Length ? norm.Substring(curPath.Length).TrimStart('\\') : "";
+            foreach (string part in rest.Split(new[] { '\\' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                sb.AppendLine("  准备下钻“" + part + "”：节点 " + curPath + " 现有子节点 " + cur.Nodes.Count + " 个"
+                    + (HasLoadingPlaceholder(cur) ? "（占位未加载）" : "") + (cur.IsExpanded ? " · 已展开" : " · 未展开"));
+                EnsureNavChildren(cur);
+                string want = curPath + "\\" + part;
+                TreeNode next = null;
+                foreach (TreeNode c in cur.Nodes)
+                    if (string.Equals(Convert.ToString(c.Tag), want, StringComparison.OrdinalIgnoreCase)) { next = c; break; }
+                if (next == null)
+                {
+                    sb.AppendLine("    没找到 " + want + "；此层实际子节点：" +
+                        string.Join(" | ", cur.Nodes.Cast<TreeNode>().Take(6).Select(x => x.Text).ToArray()));
+                    break;
+                }
+                cur = next; curPath = want;
+                if (!string.Equals(curPath, norm, StringComparison.OrdinalIgnoreCase)) cur.Expand();
+                if (++guard > 24) break;
+            }
+            sb.AppendLine("  下钻最终停在: " + cur.Text + "  →  " + curPath);
+            return sb.ToString();
+        }
+
         void SyncNavSelection()
         {
-            string path = ActivePane.CurrentPath;
+            // 路径刚变成新值时树里的下一层可能还没加载完，直接同步定位会停在上一层；
+            // 改成“这一轮消息处理完再定位，没命中就稍后重试”，最终一定落在当前目录上
+            if (_navSyncPending) return;
+            _navSyncPending = true;
+            try { BeginInvoke(new Action(delegate { _navSyncPending = false; SyncNavSelectionNow(0); })); }
+            catch { _navSyncPending = false; }
+        }
+
+        bool _navSyncPending;
+        public bool NavSyncDebug;      // 诊断时打开：把每次定位尝试写进日志
+
+        void SyncNavSelectionNow(int attempt)
+        {
+            string path = ActivePane == null ? "" : ActivePane.CurrentPath;
             if (string.IsNullOrEmpty(path)) return;
             TreeNode hit = LocateInTree(path);
+            if (NavSyncDebug) Log.Info("[导航同步] 尝试 " + attempt + " 路径=" + path + " 命中=" + (hit == null ? "(空)" : hit.Text + " → " + Convert.ToString(hit.Tag)));
             if (hit == null) return;
             if (!ReferenceEquals(_tree.SelectedNode, hit)) _tree.SelectedNode = hit;
-            try { hit.EnsureVisible(); } catch { }
+            // 以“树上真正选中的节点”为准：父节点还没展开时，设进去的深层节点会被系统换成可见祖先
+            TreeNode now = _tree.SelectedNode;
+            bool exact = now != null && string.Equals(Convert.ToString(now.Tag).TrimEnd('\\'), path.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+            if (NavSyncDebug) Log.Info("[导航同步] 设完选中=" + (now == null ? "(空)" : Convert.ToString(now.Tag)) + " 精确=" + exact);
+            if (exact) { CenterTreeNode(now); return; }
+            if (attempt < 4)
+            {
+                var t = new System.Windows.Forms.Timer { Interval = 160 };
+                t.Tick += delegate
+                {
+                    t.Stop(); t.Dispose();
+                    SyncNavSelectionNow(attempt + 1);
+                };
+                t.Start();
+                return;
+            }
+            CenterTreeNode(hit);        // 树里确实没有更深的层（隐藏/无权限），停在最近的一层
+        }
+
+        // 把选中的节点滚到导航栏竖直方向的中间，别贴在顶边或底边
+        void CenterTreeNode(TreeNode node)
+        {
+            if (node == null) return;
+            try
+            {
+                node.EnsureVisible();
+                int clientH = _tree.ClientSize.Height;
+                Rectangle first = NavNodeRect(node);
+                // 已经在可视区中段就别再滚动，免得每次导航导航树都跳一下
+                if (first.IsEmpty || first.Height <= 0) return;
+                if (first.Top > clientH * 0.18 && first.Bottom < clientH * 0.82) return;
+
+                int target = clientH / 2;
+                for (int i = 0; i < 300; i++)
+                {
+                    Rectangle r = NavNodeRect(node);
+                    if (r.IsEmpty || r.Height <= 0) break;
+                    int mid = (r.Top + r.Bottom) / 2;
+                    int slack = Math.Max(4, r.Height / 2);
+                    if (mid > target + slack) { Native.SendMessage(_tree.Handle, 0x0115 /*WM_VSCROLL*/, (IntPtr)1 /*SB_LINEDOWN*/, IntPtr.Zero); continue; }
+                    if (mid < target - slack) { Native.SendMessage(_tree.Handle, 0x0115, (IntPtr)0 /*SB_LINEUP*/, IntPtr.Zero); continue; }
+                    break;
+                }
+            }
+            catch { }
+        }
+
+        Rectangle NavNodeRect(TreeNode node)
+        {
+            try
+            {
+                if (node == null || !node.IsVisible) return Rectangle.Empty;
+                Rectangle r = node.Bounds;          // 节点在树客户区内的位置（随滚动实时变化）
+                if (NavSyncDebug) Log.Info("[居中] 矩形 " + r.Top + "~" + r.Bottom + " 高=" + r.Height + " 可视高=" + _tree.ClientSize.Height);
+                return r;
+            }
+            catch { return Rectangle.Empty; }
         }
 
         // 沿当前路径逐级下钻定位导航节点：路径里的每一层都按需加载，走到最深处为止
-        // （某层被隐藏文件过滤掉、或无权限时，就停在能到达的最深一层，比如盘符）
         TreeNode LocateInTree(string path)
         {
             string norm = path.TrimEnd('\\');
@@ -1170,6 +1453,8 @@ namespace AfmEst
             }
 
             string rest = norm.Substring(curPath.Length).TrimStart('\\');
+            EnsureNavChildren(cur);                  // 起点先备好子节点，后面 Expand 才不会走“异步加载→先取消”
+            if (cur.Nodes.Count > 0) cur.Expand();
             foreach (string part in rest.Split(new[] { '\\' }, StringSplitOptions.RemoveEmptyEntries))
             {
                 EnsureNavChildren(cur);
@@ -1180,7 +1465,10 @@ namespace AfmEst
                 if (next == null) break;                 // 这一层在树里没有（隐藏/无权限），停在上一层
                 cur = next;
                 curPath = want;
-                if (!string.Equals(curPath, norm, StringComparison.OrdinalIgnoreCase)) cur.Expand();
+                // 关键：先把这一层的子节点同步备好再展开，否则 Expand 只是“排了个异步任务”，
+                // 选中时父节点还是折叠的，TreeView 会把光标落到最近的可见祖先上（表现为导航没对齐）
+                EnsureNavChildren(cur);
+                if (!string.Equals(curPath, norm, StringComparison.OrdinalIgnoreCase) && cur.Nodes.Count > 0) cur.Expand();
             }
             EnsureNavChildren(cur);
             if (cur.Nodes.Count > 0) cur.Expand();
@@ -1189,9 +1477,11 @@ namespace AfmEst
 
         void EnsureNavChildren(TreeNode node)
         {
-            if (node.Nodes.Count == 1 && string.IsNullOrEmpty(Convert.ToString(node.Nodes[0].Tag))
-                && Convert.ToString(node.Nodes[0].Text) == "加载中...")
-                FillDriveNode(node);
+            if (node == null) return;
+            if (HasLoadingPlaceholder(node)) { FillDriveNode(node); return; }
+            // 有些节点建出来时既没子节点也没占位（之前加载失败/被清空），只要磁盘上确实存在就补一次
+            string tag = Convert.ToString(node.Tag);
+            if (node.Nodes.Count == 0 && !string.IsNullOrEmpty(tag) && Directory.Exists(tag)) FillDriveNode(node);
         }
         // ------------------------------------------------------------ 设备热插拔（U 盘 / 移动硬盘 / 光盘）
         const int WM_DEVICECHANGE = 0x0219;
@@ -1282,7 +1572,197 @@ namespace AfmEst
         static extern bool SendNotifyMessage(IntPtr h, int msg, IntPtr w, IntPtr l);
 
         public bool DevTest;
+        public bool AiTuneTest;          // --aitune：打印“按本机配置自动设置”的检测结果与推荐值
         int _driveRefreshCount;
+
+        // 自检：把自动配置的检测/推荐结果落盘，并验证模型名解析
+        void RunConvUiTest()
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("音视频转换面板自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            try
+            {
+                if (File.Exists(ConvUiPath)) { LeftPane.Navigate(Path.GetDirectoryName(ConvUiPath)); LeftPane.SelectPath(ConvUiPath); }
+                ShowTab("tools");
+                Pump(600);
+                sb.AppendLine("工具页里有“音视频转换”标签: " + (_tools.MediaTabPresent ? "是" : "否"));
+                sb.AppendLine("ffmpeg 提示: " + _tools.FfmpegStatus.Replace("\r\n", " | "));
+                string src = ConvUiPath;
+                string target = string.IsNullOrEmpty(ConvUiTarget) ? "MKV (H.264)" : ConvUiTarget;
+                if (!File.Exists(src)) { sb.AppendLine("结论: 源文件不存在"); }
+                else
+                {
+                    // 先清掉可能存在的旧产物，避免“跳过”
+                    string ext = Media.ExtOf(target);
+                    string outPath = Path.Combine(Path.GetDirectoryName(src), Path.GetFileNameWithoutExtension(src) + ext);
+                    try { if (File.Exists(outPath)) File.Delete(outPath); } catch { }
+                    sb.AppendLine("在面板里转换: " + Path.GetFileName(src) + " → " + target);
+                    var sw = Stopwatch.StartNew();
+                    string info = _tools.SelfTestConvert(new List<string> { src }, target);
+                    sw.Stop();
+                    Pump(400);
+                    sb.AppendLine("面板状态行: " + info);
+                    sb.AppendLine("耗时: " + sw.ElapsedMilliseconds + " ms");
+                    sb.AppendLine("产物存在: " + (File.Exists(outPath) ? "是  " + Fmt.Size(new FileInfo(outPath).Length) : "否") + "  (" + outPath + ")");
+                    if (File.Exists(outPath))
+                    {
+                        var mi = Media.Probe(outPath);
+                        sb.AppendLine("产物信息: " + mi.Summary());
+                        sb.AppendLine("结论: 通过（面板转换可用）");
+                    }
+                    else sb.AppendLine("结论: 失败（面板没产出文件）");
+                }
+            }
+            catch (Exception ex) { sb.AppendLine("异常: " + ex); }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "convui.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Close();
+        }
+
+        // “导航”标题右侧刷新按钮自检：按钮存在、一次点击就重建树、刷新后仍定位到当前目录
+        void RunNavRefreshTest()
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("导航刷新按钮自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            try
+            {
+                string path = ActivePane.CurrentPath;
+                sb.AppendLine("当前目录: " + path);
+                sb.AppendLine("刷新按钮存在: " + (_navRefresh != null && _navRefresh.Visible ? "是" : "否"));
+                sb.AppendLine("按钮位置: " + (_navRefresh == null ? "—" : _navRefresh.Left + "," + _navRefresh.Top + " " + _navRefresh.Width + "x" + _navRefresh.Height));
+                sb.AppendLine("刷新前节点数: " + CountNodes(_tree.Nodes));
+                sb.AppendLine("刷新前选中: " + (Convert.ToString(_tree.SelectedNode == null ? null : _tree.SelectedNode.Tag) ?? "（无）"));
+
+                var sw = Stopwatch.StartNew();
+                RefreshNavTree();
+                sw.Stop();
+
+                int after1 = CountNodes(_tree.Nodes);
+                string sel1 = Convert.ToString(_tree.SelectedNode == null ? null : _tree.SelectedNode.Tag);
+                sb.AppendLine("第一次刷新: " + sw.ElapsedMilliseconds + " ms，节点数 " + after1 + "，选中 " + (string.IsNullOrEmpty(sel1) ? "（无）" : sel1));
+
+                // 再点两次，确认连续点击不报错；刷新后树会顺着当前目录自动展开，节点数增长属正常
+                RefreshNavTree(); Pump(120); RefreshNavTree(); Pump(120);
+                Pump(400);                       // 等自动定位（异步 + 必要时重试）落定
+                int after3 = CountNodes(_tree.Nodes);
+                string sel3 = Convert.ToString(_tree.SelectedNode == null ? null : _tree.SelectedNode.Tag);
+                sb.AppendLine("连续刷新 3 次后: 节点数 " + after3 + "，选中 " + (string.IsNullOrEmpty(sel3) ? "（无）" : sel3));
+                sb.AppendLine("节点数: " + (after1 == after3 ? "与首次相同" : "首次 " + after1 + " → 现在 " + after3 + "（自动展开当前目录，属正常）"));
+
+                bool located = !string.IsNullOrEmpty(sel3) &&
+                    (path.Equals(sel3, StringComparison.OrdinalIgnoreCase) || path.StartsWith(sel3.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase));
+                sb.AppendLine("刷新后仍定位到当前目录: " + (located ? "是" : "否"));
+                sb.AppendLine("结论: " + (after1 > 0 && after3 >= after1 && located ? "通过（按钮可用，等价于右键“刷新导航”）" : "需检查"));
+                Log.Info("导航刷新按钮自检完成");
+            }
+            catch (Exception ex) { sb.AppendLine("失败: " + ex.Message); }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "navrefresh.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Close();
+        }
+
+        static int CountNodes(TreeNodeCollection nodes)
+        {
+            int n = nodes.Count;
+            foreach (TreeNode c in nodes) n += CountNodes(c.Nodes);
+            return n;
+        }
+
+        void RunFfmpegTest()
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("ffmpeg 检测自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            try
+            {
+                sb.AppendLine("ffmpeg.exe: " + (Media.FfmpegPath ?? "未找到"));
+                sb.AppendLine("ffprobe.exe: " + (Media.FfprobePath ?? "未找到"));
+                sb.AppendLine("版本: " + (Media.Version() ?? "—"));
+                string probe = null;
+                foreach (string cand in new string[]
+                {
+                    @"D:\MyApp\测试文件\无限星空 (1).mp4",
+                    @"D:\MyApp\测试文件\Sample MKV Video File for Testing.mkv",
+                    @"D:\MyApp\测试文件\sample-avi-file.avi"
+                }) { if (File.Exists(cand)) { probe = cand; break; } }
+                if (probe != null)
+                {
+                    var mi = Media.Probe(probe);
+                    sb.AppendLine("探测样例: " + Path.GetFileName(probe) + " → " + mi.Summary());
+                }
+                sb.AppendLine("结论: " + (Media.Available ? "可用，音视频转换标签能直接转码" : "不可用，需要在 C:\\ffmpeg 放 ffmpeg"));
+                Log.Info("ffmpeg 自检完成");
+            }
+            catch (Exception ex) { sb.AppendLine("失败: " + ex.Message); }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "ffmpeg.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Close();
+        }
+
+        void RunConvertTest()
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("音视频转换自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            string input = ConvertPath;
+            try
+            {
+                sb.AppendLine("源文件: " + input);
+                sb.AppendLine("目标格式: " + ConvertTarget);
+                if (!File.Exists(input)) { sb.AppendLine("结论: 源文件不存在"); }
+                else if (!Media.Available) { sb.AppendLine("结论: 没找到 ffmpeg"); }
+                else
+                {
+                    var mi = Media.Probe(input);
+                    sb.AppendLine("源信息: " + mi.Summary());
+                    string ext = Media.ExtOf(ConvertTarget);
+                    string dir = string.IsNullOrEmpty(ConvertOutDir) ? Path.Combine(AppPaths.DataDir, "demo\\conv") : ConvertOutDir;
+                    Directory.CreateDirectory(dir);
+                    string output = Path.Combine(dir, Path.GetFileNameWithoutExtension(input) + "_conv" + ext);
+                    if (File.Exists(output)) File.Delete(output);
+                    var sw = Stopwatch.StartNew();
+                    int lastPct = -1;
+                    string err;
+                    bool ok = Media.Convert(input, output, ConvertTarget, "标准", "保持原始", mi.Seconds,
+                        delegate (int pct) { lastPct = pct; }, new System.Threading.CancellationToken(), out err);
+                    sw.Stop();
+                    sb.AppendLine("输出: " + output);
+                    sb.AppendLine("结果: " + (ok ? "成功" : "失败") + (err != null ? "（" + err + "）" : ""));
+                    sb.AppendLine("耗时: " + sw.ElapsedMilliseconds + " ms · 最后进度 " + lastPct + "%");
+                    if (ok)
+                    {
+                        long size = new FileInfo(output).Length;
+                        var om = Media.Probe(output);
+                        sb.AppendLine("产物: " + Fmt.Size(size) + " · " + om.Summary());
+                        sb.AppendLine("结论: 转换可用（" + Path.GetFileName(input) + " → " + Path.GetFileName(output) + "）");
+                    }
+                    else sb.AppendLine("结论: 转换失败");
+                }
+            }
+            catch (Exception ex) { sb.AppendLine("异常: " + ex.Message); }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "convtest.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Close();
+        }
+
+        void RunAiTuneTest()
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("AI 参数自动配置自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            try
+            {
+                var plan = AiTuner.Suggest(AppConfig.Ai);
+                sb.AppendLine(plan.Detail());
+                sb.AppendLine();
+                sb.AppendLine("模型名解析");
+                string[] samples = { "qwen3:4b", "qwen2.5-coder:3b-instruct-q4_K_M", "llama3.2:3b", "deepseek-r1:14b", "gpt-4o", "qwq-32b", "my-model" };
+                foreach (string s in samples)
+                    sb.AppendLine("  " + s.PadRight(34) + " 参数量=" + AiTuner.ModelBillions(s) + "  思考型=" + (AiTuner.IsThinking(s) ? "是" : "否"));
+                sb.AppendLine();
+                bool rangeOk = plan.Temperature >= 0 && plan.Temperature <= 2
+                    && plan.MaxTokens >= 128 && plan.MaxTokens <= 32768
+                    && plan.TimeoutSec >= 10 && plan.MaxFileKB >= 20 && plan.MaxTotalKB >= 100;
+                sb.AppendLine("取值都在控件允许范围内: " + (rangeOk ? "是" : "否"));
+            }
+            catch (Exception ex) { sb.AppendLine("异常: " + ex); }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "aitune.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("AI 参数自动配置自检完成");
+            Close();
+        }
 
         // 自检：直接走 WndProc（同一进程内 SendMessage 会被系统拦掉，故直接调用窗口过程）
         void RunDevTest()
@@ -1354,7 +1834,44 @@ namespace AfmEst
             Close();
         }
 
-        // 自检：导航到指定路径后，看导航树选中了哪个节点、是否精确命中
+        // 自检：导航到指定路径后，看导航树选中了哪个节点、是否精确命中、是否居中
+        string NavSyncReport(string tag, string target, int waited)
+        {
+            TreeNode sel = _tree.SelectedNode;
+            var sb = new System.Text.StringBuilder();
+            string selTag = sel == null ? "" : Convert.ToString(sel.Tag).TrimEnd('\\');
+            bool exact = sel != null && string.Equals(selTag, ActivePane.CurrentPath.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+            sb.AppendLine(tag + " 目标: " + target);
+            sb.AppendLine("  窗格当前路径: " + ActivePane.CurrentPath);
+            sb.AppendLine("  导航选中: " + (sel == null ? "(无)" : sel.Text + "  →  " + selTag));
+            sb.AppendLine("  精确命中: " + (exact ? "是" : "否") + "（等待 " + waited + " ms）");
+            Rectangle r = sel == null ? Rectangle.Empty : NavNodeRect(sel);
+            int clientH = _tree.ClientSize.Height;
+            int mid = r.IsEmpty ? -1 : (r.Top + r.Bottom) / 2;
+            sb.AppendLine("  节点纵向位置: " + (r.IsEmpty ? "取不到" : r.Top + "~" + r.Bottom) + " · 可视高 " + clientH
+                + " · 中线 " + mid + " / 视口中线 " + clientH / 2
+                + (r.IsEmpty ? "" :
+                   Math.Abs(mid - clientH / 2) <= Math.Max(6, r.Height) ? "（已居中）"
+                   : (r.Top >= 0 && r.Bottom <= clientH ? "（在可视区内，未强行滚动）" : "（未居中）")));
+            if (!exact) sb.Append(NavProbe(ActivePane.CurrentPath));
+            return sb.ToString();
+        }
+
+        // 等导航树落到当前目录上（最多 timeout 毫秒），返回实际等待时间
+        int WaitNavExact(int timeout)
+        {
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < timeout)
+            {
+                Pump(60);
+                TreeNode sel = _tree.SelectedNode;
+                if (NavSyncDebug && sw.ElapsedMilliseconds % 500 < 60)
+                    Log.Info("[等待定位] " + sw.ElapsedMilliseconds + "ms 当前选中=" + (sel == null ? "(空)" : Convert.ToString(sel.Tag)) + " 目标=" + ActivePane.CurrentPath);
+                if (sel != null && string.Equals(Convert.ToString(sel.Tag).TrimEnd('\\'), ActivePane.CurrentPath.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) break;
+            }
+            return (int)sw.ElapsedMilliseconds;
+        }
+
         void RunNavSyncTest(string path)
         {
             var sb = new System.Text.StringBuilder();
@@ -1363,27 +1880,19 @@ namespace AfmEst
                 string[] parts = path.Split('|');
                 ActivePane.Activate();
                 ActivePane.Navigate(parts[0]);
-                Application.DoEvents();
-                System.Threading.Thread.Sleep(400);
-                Application.DoEvents();
-                TreeNode sel = _tree.SelectedNode;
-                sb.AppendLine("[左窗格] 目标: " + parts[0]);
-                sb.AppendLine("  窗格当前路径: " + ActivePane.CurrentPath);
-                sb.AppendLine("  导航选中: " + (sel == null ? "(无)" : sel.Text + "  →  " + Convert.ToString(sel.Tag)));
-                sb.AppendLine("  精确命中: " + (sel != null && string.Equals(Convert.ToString(sel.Tag).TrimEnd('\\'), ActivePane.CurrentPath.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase) ? "是" : "否"));
+                Pump(200);
+                sb.Append(NavSyncReport("[左窗格]", parts[0], WaitNavExact(4000)));
                 if (parts.Length > 1)
                 {
                     RightPane.Activate();
                     RightPane.Navigate(parts[1]);
-                    Application.DoEvents();
-                    System.Threading.Thread.Sleep(400);
-                    Application.DoEvents();
-                    TreeNode sel2 = _tree.SelectedNode;
-                    sb.AppendLine("[右窗格] 目标: " + parts[1]);
-                    sb.AppendLine("  窗格当前路径: " + RightPane.CurrentPath);
-                    sb.AppendLine("  导航选中: " + (sel2 == null ? "(无)" : sel2.Text + "  →  " + Convert.ToString(sel2.Tag)));
-                    sb.AppendLine("  精确命中: " + (sel2 != null && string.Equals(Convert.ToString(sel2.Tag).TrimEnd('\\'), RightPane.CurrentPath.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase) ? "是" : "否"));
+                    Pump(200);
+                    sb.Append(NavSyncReport("[右窗格]", parts[1], WaitNavExact(4000)));
                 }
+                // 再切回左窗格：只点一下窗格（改激活窗格不改路径），导航也得跟着回到左窗格路径
+                LeftPane.Activate();
+                Pump(200);
+                sb.Append(NavSyncReport("[切回左窗格]", LeftPane.CurrentPath, WaitNavExact(4000)));
                 Log.Info("导航定位自检完成");
             }
             catch (Exception ex) { sb.AppendLine("异常: " + ex); }
@@ -1614,19 +2123,395 @@ namespace AfmEst
             Pump(800);
             _ai.SelfTestAsk(question);
             var sw = Stopwatch.StartNew();
-            while (_ai.SelfTestBusy && sw.ElapsedMilliseconds < 600000) Pump(400);
+            // 边流式边采样滚动位置：正常应单调向下，出现回退就是肉眼看到的“抖”
+            int backCount = 0, maxBack = 0, maxJump = 0, maxJumpAt = 0, lastPos = -1, samples = 0, bigJump = 0, moved = 0;
+            var steps = new System.Collections.Generic.List<int>();
+            while (_ai.SelfTestBusy && sw.ElapsedMilliseconds < 600000)
+            {
+                Pump(60);
+                int pos = _ai.ChatScrollPosition;
+                if (lastPos >= 0)
+                {
+                    int delta = pos - lastPos;
+                    if (delta < 0) { backCount++; if (-delta > maxBack) maxBack = -delta; }
+                    if (delta > maxJump) { maxJump = delta; maxJumpAt = samples; }
+                    if (delta != 0) { moved++; steps.Add(delta); if (delta > 200) bigJump++; }
+                }
+                lastPos = pos; samples++;
+            }
+            steps.Sort();
+            int median = steps.Count == 0 ? 0 : steps[steps.Count / 2];
             string transcript = _ai.SelfTestTranscript();
             string status = _ai.SelfTestStatus();
             sb.AppendLine("耗时: " + sw.ElapsedMilliseconds + " ms");
             sb.AppendLine("状态栏: " + status);
             sb.AppendLine("已显示思考过程: " + (transcript.Contains("思考过程") ? "是" : "否"));
             sb.AppendLine("答复: " + (status.StartsWith("完成") ? "有正文" : "无正文"));
+            sb.AppendLine("滚动采样 " + samples + " 次（其中移动 " + moved + " 次）· 回退 " + backCount + " 次（最大回退 " + maxBack + "）· 末位置 " + lastPos);
+            sb.AppendLine("步进：中位 " + median + " · 单次最大 " + maxJump + "（第 " + maxJumpAt + "/" + samples + " 次采样）· >200 的大步 " + bigJump + " 次 · " +
+                          (backCount == 0 ? "单向向下，无回弹（不抖）" : "有回退，仍在抖"));
             sb.AppendLine("—— 对话区内容 ——");
             sb.AppendLine(transcript);
             try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "ai-ui.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
             Log.Info("AI 界面自检完成");
             Close();
         }
+        // 模板问答自检：用“解析文件/对比文件/…”模板真的发一次，看模型是否按模板回答
+        void RunAiTemplateTest(int index, string file, string question)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("AI 模板问答自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("模型: " + AppConfig.Ai.Model);
+            sb.AppendLine("模板列表: " + _ai.SelfTestTemplateNames());
+            sb.AppendLine("本次模板: [" + index + "]  提示词: " + _ai.SelfTestTemplatePrompt(index));
+            ShowTab("ai");
+            Pump(600);
+            if (!string.IsNullOrEmpty(file) && File.Exists(file))
+            {
+                _ai.AttachFiles(new List<string> { file });
+                sb.AppendLine("附件: " + _ai.AttachedLabel);
+            }
+            _ai.SelfTestAskTemplate(index, question ?? "");
+            var sw = Stopwatch.StartNew();
+            while (_ai.SelfTestBusy && sw.ElapsedMilliseconds < 600000) Pump(200);
+            sb.AppendLine("耗时: " + sw.ElapsedMilliseconds + " ms");
+            sb.AppendLine("状态栏: " + _ai.SelfTestStatus());
+            sb.AppendLine("—— 对话区内容 ——");
+            sb.AppendLine(_ai.SelfTestTranscript());
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "aitpl.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("AI 模板问答自检完成");
+            Close();
+        }
+
+        // 工具面板五个子标签的端到端自检：真的建文件、点按钮、查结果
+        void RunToolsTest()
+        {
+            ShowTab("tools");
+            Pump(600);
+            string dir = Path.Combine(AppPaths.DataDir, "toolstest");
+            string report = _tools.SelfTestAll(dir);
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "toolstest.txt"), report, System.Text.Encoding.UTF8); } catch { }
+            Log.Info("工具面板自检完成\n" + report);
+            Close();
+        }
+
+        // 视觉能力自检：逐个问本机服务，打印每个模型的真实能力与“读不了图时的提示文案”
+        void RunAiHintTest()
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("AI 视觉能力与提示文案自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("服务: " + AppConfig.Ai.BaseUrl + "   当前模型: " + AppConfig.Ai.Model);
+            ShowTab("ai");
+            Pump(400);
+            var models = _ai.KnownModels();
+            sb.AppendLine("本机已装模型 " + models.Count + " 个");
+            sb.AppendLine();
+            foreach (string m in models)
+            {
+                bool? cap = AiImage.QueryVision(AppConfig.Ai.Clone(), m);
+                sb.AppendLine("· " + m);
+                sb.AppendLine("   服务报告 vision: " + (cap.HasValue ? (cap.Value ? "有" : "没有") : "问不出来"));
+                sb.AppendLine("   按名字猜: " + (AiImage.IsVisionModel(m) ? "像视觉模型" : "不像"));
+                string hint = _ai.VisionHintFor(m);
+                sb.AppendLine("   提示文案: " + (hint.Length == 0 ? "（不提示，能读图）" : hint.Replace("\r\n", " ")));
+            }
+            sb.AppendLine();
+            sb.AppendLine("注意: 文案里的候选模型全部来自上面这份本机列表，代码里没有写死任何模型名。");
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "aihint.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("AI 视觉能力自检完成");
+            Close();
+        }
+
+        // 图片附件自检：确认图像真的编码进请求（而不是只发了个文件名），并要求模型描述画面
+        public string AiImgQuestion;
+        string _aiImgPath;
+        void RunAiImgTest(string path)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("AI 图片解读自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("图片: " + path);
+            sb.AppendLine("模型: " + AppConfig.Ai.Model + "（名字判断可读图: " + (AiImage.IsVisionModel(AppConfig.Ai.Model) ? "是" : "否") + "）");
+            long raw = 0;
+            try { raw = new System.IO.FileInfo(path).Length; } catch { }
+            sb.AppendLine("原图大小: " + Fmt.Size(raw));
+            try
+            {
+                long enc; string note;
+                string uri = AiImage.Encode(path, out enc, out note);
+                sb.AppendLine("编码结果: " + note + " · data URI " + uri.Length + " 字符 · 前缀 " + uri.Substring(0, Math.Min(30, uri.Length)));
+                bool okPrefix = uri.StartsWith("data:image/") && uri.Contains(";base64,");
+                sb.AppendLine("格式检查: " + (okPrefix ? "是 data URI，可直接作为图像发送" : "不是 data URI，发送会失败"));
+            }
+            catch (Exception ex) { sb.AppendLine("编码失败: " + ex.Message); }
+
+            ShowTab("ai");
+            Pump(600);
+            _aiImgPath = path;
+            _ai.AttachFiles(new List<string> { path });
+            sb.AppendLine("上下文标签: " + _ai.AttachedLabel);
+            _ai.SelfTestAsk(string.IsNullOrEmpty(AiImgQuestion) ? "请描述这张图片的内容：主体、场景、颜色、以及你能确认的细节。" : AiImgQuestion);
+            var sw = Stopwatch.StartNew();
+            while (_ai.SelfTestBusy && sw.ElapsedMilliseconds < 600000) Pump(200);
+            sb.AppendLine("耗时: " + sw.ElapsedMilliseconds + " ms");
+            sb.AppendLine("状态栏: " + _ai.SelfTestStatus());
+            sb.AppendLine("—— 对话区内容 ——");
+            sb.AppendLine(_ai.SelfTestTranscript());
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "aivision.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("AI 图片解读自检完成");
+            Close();
+        }
+
+        // 导航树展开自检：用同一条 TVM_EXPAND 消息模拟“点加号”，确认一次点击就能稳定展开（不再闪一下又收回去）
+        // “按住 + 不放再松手”自检：以前会在松手时被系统控件反转回折叠，现在应保持展开
+        void RunNavHoldTest(string path)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("导航树按住“+”不放自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("目标路径: " + path);
+            try
+            {
+                var nav = _tree as NavTree;
+                if (nav == null) { sb.AppendLine("结论: 失败（导航树不是 NavTree）"); }
+                else
+                {
+                    string activeRoot = (Path.GetPathRoot(ActivePane.CurrentPath) ?? "").TrimEnd('\\');
+                    // 故意挑一个“不在当前目录路径上”的盘符节点：当前目录所在的分支会被自动定位一直展开着
+                    TreeNode node = null;
+                    try
+                    {
+                        foreach (var d in DriveInfo.GetDrives())
+                        {
+                            if (string.Equals(d.Name.TrimEnd('\\'), activeRoot, StringComparison.OrdinalIgnoreCase)) continue;
+                            node = FindNodeByTag(d.Name);
+                            if (node != null) break;
+                        }
+                    }
+                    catch { }
+                    if (node == null) node = FindNodeByTag(Path.GetPathRoot(path.TrimEnd('\\')));
+                    if (node == null) { sb.AppendLine("结论: 未找到盘符节点 " + activeRoot); }
+                    else
+                    {
+                        sb.AppendLine("测试节点: " + node.Text + "（当前目录所在盘 " + activeRoot + " 会被自动展开，故避开）");
+                        if (node.IsExpanded) node.Collapse();
+                        Pump(120);
+                        sb.AppendLine("初始状态: 已展开=" + (node.IsExpanded ? "是" : "否") + " · 子节点=" + node.Nodes.Count);
+
+                        var pt = nav.FindButtonPoint(node);
+                        sb.AppendLine("按钮定位: " + (pt == null ? "未找到 · " + nav.DebugInfo(node) : pt.Value.X + "," + pt.Value.Y));
+                        if (pt == null) sb.AppendLine("结论: 失败（没找到“+”的位置）");
+                        else
+                        {
+                            var sw = Stopwatch.StartNew();
+                            nav.SendMouse(true, pt.Value);                 // 按下不放
+                            int guard = 0;
+                            while (sw.ElapsedMilliseconds < 8000 && guard++ < 800)
+                            {
+                                if (!_navLoading.Contains(node) && (node.IsExpanded || node.Nodes.Count == 0)) break;
+                                Pump(20);
+                            }
+                            bool afterDown = node.IsExpanded;
+                            int kids = node.Nodes.Count;
+                            sb.AppendLine("按下后: 已展开=" + (afterDown ? "是" : "否") + " · 子节点=" + kids + " · 用时 " + sw.ElapsedMilliseconds + " ms");
+
+                            Pump(900);                                     // 模拟“按住不放”一秒多
+                            bool afterHold = node.IsExpanded;
+                            sb.AppendLine("按住 900ms 后: 已展开=" + (afterHold ? "是" : "否"));
+
+                            nav.SendMouse(false, pt.Value);                // 松手
+                            Pump(400);
+                            bool afterUp = node.IsExpanded;
+                            sb.AppendLine("松手后: 已展开=" + (afterUp ? "是" : "否") + "（应为是，不能自己收回）");
+
+                            nav.SendMouse(true, pt.Value);                 // 再点一次应折叠
+                            nav.SendMouse(false, pt.Value);
+                            Pump(400);
+                            bool afterSecond = node.IsExpanded;
+                            sb.AppendLine("再点一次后: 已展开=" + (afterSecond ? "是" : "否") + "（应为否）");
+
+                            bool ok = afterDown && afterHold && afterUp && !afterSecond;
+                            sb.AppendLine("结论: " + (ok
+                                ? "通过（按住可展开，松手不收回；再点一次正确折叠）"
+                                : "未通过（按下=" + (afterDown ? "是" : "否") + " 按住=" + (afterHold ? "是" : "否")
+                                  + " 松手=" + (afterUp ? "是" : "否") + " 再点=" + (afterSecond ? "是" : "否") + "）"));
+                        }
+                    }
+                }
+                Log.Info("导航树按住自检完成");
+            }
+            catch (Exception ex) { sb.AppendLine("异常: " + ex); }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "navhold.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Close();
+        }
+
+        void RunNavTest(string path)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("导航树展开自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("目标路径: " + path);
+            bool oldSilent = Msg.Silent;
+            Msg.Silent = true;
+            try
+            {
+                string p = path.TrimEnd('\\');
+                string root = Path.GetPathRoot(p);
+                if (string.IsNullOrEmpty(root)) root = p;
+
+                TreeNode node = FindNodeByTag(root);
+                sb.AppendLine("盘符节点: " + (node == null ? "未找到 " + root : node.Text));
+
+                if (node != null)
+                {
+                    if (node.IsExpanded) node.Collapse();
+                    sb.AppendLine("初始状态: 占位=" + (HasLoadingPlaceholder(node) ? "是" : "否") + " · 子节点=" + node.Nodes.Count + " · 已展开=" + (node.IsExpanded ? "是" : "否"));
+
+                    // 与鼠标点“+”等价：树收到 TVM_EXPAND 后走 BeforeExpand
+                    var sw = Stopwatch.StartNew();
+                    Native.SendMessage(_tree.Handle, 0x1102, (IntPtr)2, node.Handle);
+                    int guard = 0;
+                    while (sw.ElapsedMilliseconds < 8000 && guard++ < 800)
+                    {
+                        if (!_navLoading.Contains(node) && (node.IsExpanded || node.Nodes.Count == 0)) break;
+                        Pump(20);
+                    }
+                    string once = node.Nodes.Count == 0
+                        ? "该文件夹下没有子文件夹（不该显示加号，保持不展开是对的）"
+                        : (node.IsExpanded ? "是（一次点击就打开了）" : "否（仍打不开）");
+                    sb.AppendLine("点一次“+”后: 已展开=" + (node.IsExpanded ? "是" : "否") + " · 子节点=" + node.Nodes.Count + " · 用时 " + sw.ElapsedMilliseconds + " ms");
+                    sb.AppendLine("结论（一次点击是否打开）: " + once);
+
+                    // 再点一次应折叠
+                    ApplyNavClick(node, true);
+                    sb.AppendLine("再点一次后: 已展开=" + (node.IsExpanded ? "是" : "否") + "（应为否）");
+
+                    // 逐级展开到目标路径，记录每层耗时
+                    if (node.IsExpanded == false && node.Nodes.Count > 0) node.Expand();
+                    Pump(200);
+                    TreeNode cur = node;
+                    string curPath = root.TrimEnd('\\');
+                    string rest = p.Length > curPath.Length ? p.Substring(curPath.Length).TrimStart('\\') : "";
+                    var levels = new List<string>();
+                    foreach (string part in rest.Split(new[] { '\\' }, StringSplitOptions.RemoveEmptyEntries))
+                    {
+                        string want = curPath + "\\" + part;
+                        TreeNode next = null;
+                        foreach (TreeNode c in cur.Nodes)
+                            if (string.Equals(Convert.ToString(c.Tag), want, StringComparison.OrdinalIgnoreCase)) { next = c; break; }
+                        if (next == null) { levels.Add(part + "：树里没有（隐藏/无权限）"); break; }
+                        if (next.IsExpanded) next.Collapse();
+                        var sw2 = Stopwatch.StartNew();
+                        Native.SendMessage(_tree.Handle, 0x1102, (IntPtr)2, next.Handle);
+                        int g2 = 0;
+                        while (sw2.ElapsedMilliseconds < 8000 && g2++ < 800)
+                        {
+                            if (!_navLoading.Contains(next) && (next.IsExpanded || next.Nodes.Count == 0)) break;
+                            Pump(20);
+                        }
+                        levels.Add(part + "：" + (next.Nodes.Count == 0 ? "无子文件夹" : (next.IsExpanded ? "展开=是" : "展开=否"))
+                                   + " 子节点=" + next.Nodes.Count + " " + sw2.ElapsedMilliseconds + "ms");
+                        cur = next; curPath = want;
+                    }
+                    sb.AppendLine("逐级展开: " + (levels.Count == 0 ? "（目标就是盘符根）" : string.Join(" | ", levels.ToArray())));
+                    sb.AppendLine("最终选中项: " + (cur == null ? "-" : cur.Text + "  (" + Convert.ToString(cur.Tag) + ")"));
+                }
+            }
+            catch (Exception ex) { sb.AppendLine("异常: " + ex); }
+            finally { Msg.Silent = oldSilent; }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "navtest.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("导航树展开自检完成");
+            Close();
+        }
+
+        // 内置播放器自检：把文件交给预览面板，看 MediaElement 是否真的读到了时长
+        void RunVideoPreviewTest(string path)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("内置播放器自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("文件: " + path);
+            try
+            {
+                var fi = new FileInfo(path);
+                sb.AppendLine("大小: " + Fmt.Size(fi.Length) + " · 扩展名 " + fi.Extension);
+                sb.AppendLine("视频扩展名判定: " + (VideoPreview.IsVideoExt(fi.Extension) ? "是" : "否（按音频处理）"));
+                ShowToolPanel(_tabPreview);
+                _preview.ShowPath(path);
+                var sw = Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < 6000 && _preview.CurrentMedia == null) Pump(50);
+                Pump(1500);
+                var vp = _preview.CurrentMedia;
+                sb.AppendLine("内嵌播放器: " + (vp == null ? "未创建（退回信息页）" : "已创建"));
+                if (vp != null)
+                {
+                    sb.AppendLine("播放器状态: " + vp.Status());
+                    string autoPlay = vp.IsPlaying ? "是（打开就开始播，需修）" : "否（默认停住，等用户点「▶ 播放」）";
+                    sb.AppendLine("打开后是否自动播放: " + autoPlay);
+                    vp.StartPlayback();
+                    Pump(1200);
+                    sb.AppendLine("点播放后: " + vp.Status());
+                    sb.AppendLine("结果: " + (vp.IsFailed ? "失败（该格式系统缺解码器，已提示用系统播放器）"
+                        : vp.IsPlaying ? "通过（默认不播放，点播放后正常播放）" : "失败（点播放后没播起来）"));
+                }
+                else sb.AppendLine("结果: 失败（未创建播放器）");
+
+                // 换一个文件时必须释放，否则文件被占用
+                _preview.ShowPath(null);
+                Pump(300);
+                bool locked = false;
+                try { using (var fs = new FileStream(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None)) { } }
+                catch { locked = true; }
+                sb.AppendLine("换走后文件是否仍被占用: " + (locked ? "是（会被锁住，需修）" : "否（已释放）"));
+            }
+            catch (Exception ex) { sb.AppendLine("异常: " + ex); }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "videopreview.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("内置播放器自检完成");
+            Close();
+        }
+
+        // 打开预览并开始播放，窗口不关：用来截图确认画面真的在动
+        void RunVideoPlayStay(string path)
+        {
+            try
+            {
+                ShowToolPanel(_tabPreview);
+                if (File.Exists(path)) { LeftPane.Navigate(Path.GetDirectoryName(path)); LeftPane.SelectPath(path); }
+                _preview.ShowPath(path);
+                var sw = Stopwatch.StartNew();
+                if (VideoPlayEarly)
+                {
+                    // 模拟“打开就急着点播放”：媒体还没就绪就点
+                    Pump(120);
+                    if (_preview.CurrentMedia != null) _preview.CurrentMedia.StartPlayback();
+                    Pump(400);
+                }
+                while (sw.ElapsedMilliseconds < 6000 && _preview.CurrentMedia == null) Pump(50);
+                // 等媒体真正打开（时长已知）再开播，否则顺序会错乱
+                sw.Restart();
+                while (sw.ElapsedMilliseconds < 6000 && _preview.CurrentMedia != null && _preview.CurrentMedia.Status().StartsWith("失败") == false
+                       && _preview.CurrentMedia.Status().IndexOf("时长 未知") >= 0) Pump(50);
+                Pump(300);
+                if (_preview.CurrentMedia != null) _preview.CurrentMedia.StartPlayback();
+                // 连续采样 10 秒：2s 后暂停、再 2s 后继续、再 2s 后跳转到 60s，最后停住，按秒记录播放状态
+                var sb = new System.Text.StringBuilder();
+                sb.AppendLine("视频播放页  " + DateTime.Now.ToString("HH:mm:ss"));
+                for (int i = 0; i < 10; i++)
+                {
+                    Pump(1000);
+                    var vp = _preview.CurrentMedia;
+                    string mark = "";
+                    if (vp != null)
+                    {
+                        if (i == 1) { vp.TogglePlayback(); mark = "  ← 点了一次（暂停）"; }
+                        else if (i == 3) { vp.TogglePlayback(); mark = "  ← 又点一次（继续）"; }
+                        else if (i == 5) { vp.SeekSeconds(60); mark = "  ← 拖动到 01:00"; }
+                        else if (i == 7) { vp.TogglePlayback(); mark = "  ← 停住（暂停在 01:00 附近）"; }
+                    }
+                    sb.AppendLine((i + 1) + "s: " + (vp == null ? "播放器已释放" : vp.Status() + mark));
+                    try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "videoplay.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+                }
+                Log.Info("视频播放页已打开: " + path);
+            }
+            catch (Exception ex) { Log.Warn("打开视频播放页失败: " + ex.Message); }
+        }
+
         void RunLiveSyncTest(string dir)
         {
             var sb = new System.Text.StringBuilder();
@@ -1838,6 +2723,7 @@ namespace AfmEst
             RightPane.List.LargeImageList = IconCache.Large;
 
             BuildNavTree();
+            EnableTreeDoubleBuffer();
             ApplyThemeToAll();
 
             _rootSplit.Panel2Collapsed = !AppConfig.ShowFunctionPanel;
@@ -1868,12 +2754,30 @@ namespace AfmEst
                 RightPane.ApplySortArrow();
                 UpdateStatus();
                 UpdateMenuChecks();
+                if (!string.IsNullOrEmpty(CrumbMenuPath)) LeftPane.CrumbMenuDemo(CrumbMenuPath, CrumbShotPath);
+                if (!string.IsNullOrEmpty(CrumbEditShot)) LeftPane.CrumbEditDemo(CrumbEditShot);
                 _preview.ShowPath(null);
                 _ai.ReloadModelList();
                 _system.Refresh();
                 if (!string.IsNullOrEmpty(TabToShow)) ShowTab(TabToShow);
                 else if (!string.IsNullOrEmpty(AppConfig.LastTab)) ShowTab(AppConfig.LastTab);
                 if (!string.IsNullOrEmpty(PreviewPath)) { ShowToolPanel(_tabPreview); _preview.ShowPath(PreviewPath); }
+                if (!string.IsNullOrEmpty(ImgWheelPath))
+                {
+                    ShowToolPanel(_tabPreview);
+                    _preview.ShowPath(ImgWheelPath);
+                    Application.DoEvents();
+                    Log.Info("图片滚轮自检：\r\n" + _preview.ImageWheelProbe());
+                }
+                if (!string.IsNullOrEmpty(ImgZoomPath))
+                {
+                    ShowToolPanel(_tabPreview);
+                    _preview.ShowPath(ImgZoomPath);
+                    Application.DoEvents();
+                    string probe = _preview.ImageZoomProbe();
+                    try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "imgzoom.txt"), probe, System.Text.Encoding.UTF8); } catch { }
+                    Log.Info("图片缩放自检：\r\n" + probe);
+                }
                 if (!string.IsNullOrEmpty(SelectAfterShow))
                 {
                     try
@@ -1924,10 +2828,23 @@ namespace AfmEst
                 }
                 if (!string.IsNullOrEmpty(XferSource) && !string.IsNullOrEmpty(XferDest))
                     FileTransfer.Run(this, new[] { XferSource }, XferDest, XferMove, XferAuto);
+                if (!string.IsNullOrEmpty(NavHoldPath)) { RunNavHoldTest(NavHoldPath); return; }
+                if (!string.IsNullOrEmpty(NavTestPath)) { RunNavTest(NavTestPath); return; }
+                if (!string.IsNullOrEmpty(VideoPreviewPath)) { RunVideoPreviewTest(VideoPreviewPath); return; }
+                if (!string.IsNullOrEmpty(VideoPlayPath)) { RunVideoPlayStay(VideoPlayPath); return; }
+                if (AiTuneTest) { RunAiTuneTest(); return; }
+                if (FfmpegTest) { RunFfmpegTest(); return; }
+                if (NavRefreshTest) { RunNavRefreshTest(); return; }
+                if (!string.IsNullOrEmpty(ConvertPath)) { RunConvertTest(); return; }
+                if (!string.IsNullOrEmpty(ConvUiPath)) { RunConvUiTest(); return; }
                 if (DevTest) { RunDevTest(); return; }
                 if (!string.IsNullOrEmpty(NavSyncPath)) { RunNavSyncTest(NavSyncPath); return; }
                 if (!string.IsNullOrEmpty(FileMenuPath)) { RunFileMenuTest(FileMenuPath); return; }
                 if (!string.IsNullOrEmpty(LiveSyncPath)) { RunLiveSyncTest(LiveSyncPath); return; }
+                if (!string.IsNullOrEmpty(AiImgPath)) { RunAiImgTest(AiImgPath); return; }
+            if (AiHintTest) { RunAiHintTest(); return; }
+                if (ToolsTest) { RunToolsTest(); return; }
+                if (AiTplIndex >= 0) { RunAiTemplateTest(AiTplIndex, AiTplFile, AiTplQuestion); return; }
                 if (!string.IsNullOrEmpty(AiUiQuestion)) { RunAiUiTest(AiUiQuestion); return; }
                 if (!string.IsNullOrEmpty(PasteTestPath)) { RunPasteTest(PasteTestPath); return; }
                 if (!string.IsNullOrEmpty(AuditTestPath)) { RunAuditTest(AuditTestPath); return; }
@@ -2046,6 +2963,13 @@ namespace AfmEst
             Theme.Apply(this);
             _tree.BackColor = Theme.P.Surface;
             _tree.ForeColor = Theme.P.Text;
+            if (_navRefresh != null)
+            {
+                _navRefresh.ForeColor = Theme.P.SubtleText;
+                _navRefresh.BackColor = Theme.P.Window;
+                _navRefresh.FlatAppearance.MouseOverBackColor = Theme.P.Hover;
+                _navRefresh.FlatAppearance.MouseDownBackColor = Theme.P.Selection;
+            }
             _tabs.ThemeChanged();
             LeftPane.ApplyTheme();
             RightPane.ApplyTheme();

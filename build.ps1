@@ -20,7 +20,8 @@ $refs = @(
     'System.IO.Compression.FileSystem.dll', 'System.Management.dll', 'System.Xml.dll'
 ) | ForEach-Object { '/r:' + (Join-Path $fw $_) }
 # WIC 解码（WebP / HEIC 等）：WPF 的图像组件是系统自带程序集，不随 exe 打包
-foreach ($n in 'PresentationCore', 'WindowsBase', 'System.Xaml') {
+# PresentationFramework + WindowsFormsIntegration 供内置音视频预览（MediaElement 放进 ElementHost）
+foreach ($n in 'PresentationCore', 'PresentationFramework', 'WindowsBase', 'System.Xaml', 'WindowsFormsIntegration') {
     $dll = Join-Path $fw "WPF\$n.dll"
     if (-not (Test-Path $dll)) {
         $dll = Get-ChildItem 'C:\Windows\Microsoft.NET\assembly' -Directory -Filter $n -Recurse -ErrorAction SilentlyContinue |

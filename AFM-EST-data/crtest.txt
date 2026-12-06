@@ -1,0 +1,22 @@
+﻿面包屑自检 全部通过：通过 16 / 共 16
+
+[通过] 本地路径拆成 4 段（D: / MyApp / Novel_Reader / publish-v2）
+[通过] 「此电脑」单段
+[通过] UNC 路径拆成 3 段（srv\share / a / b）
+[通过] 宽度 900 时不折叠（HiddenCount=0）
+  宽 300 时折叠段: D: / MyApp
+[通过] 宽度不足时折叠出「…」（HiddenCount=2）
+[通过] 折叠的第 1 段是 D:
+  「…」菜单: D: , MyApp
+[通过] 「…」下拉列出被折掉的上级（2 项）
+  D:\MyApp 下拉: AFM-EST文件管理器 , AI API Key , AiBooks , AiFileViewer , AIWorks , Az-Player , Az-Player-J , bjq , bjq-web , BookLib , BtDown , download , fsyy-game , gpfx , gpfx-yb , html , jbs-game , jygame , MusicDown , Novel_Reader , ollama-models-sw , Phone2pc , Py-inst , SdGame , so-novel-main , sysinfo , txl , WinDesk , wjssdb-qt6 , xxgame , xxydq , xxydq-web , xyx , xyx-web , 测试文件 , 定海神珠-大纲 , 开发看电视软件
+[通过] 点 MyApp 的下拉里有 Novel_Reader
+[通过] 点 MyApp 的下拉里有 AFM-EST文件管理器
+  盘符下拉: C:  Win10ProW X64 , D:  Tools , E:  Backup , F: , G:  PS2000
+[通过] 「此电脑」下拉列出盘符（5 个）
+[通过] 空文件夹下拉显示灰色「（没有子文件夹）」
+[通过] 点下拉条目触发跳转（回调收到: D:\MyApp\Novel_Reader）
+[通过] 跳转目标是 D:\MyApp\Novel_Reader
+[通过] 特殊路径不崩: 「」→ 1 项
+[通过] 特殊路径不崩: 「Z:\nonexist\x」→ 1 项
+[通过] 特殊路径不崩: 「::computer」→ 5 项

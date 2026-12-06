@@ -1,0 +1,6 @@
+﻿ffmpeg 检测自检  2026-12-06 12:24:17
+ffmpeg.exe: C:\ffmpeg\bin\ffmpeg.exe
+ffprobe.exe: C:\ffmpeg\bin\ffprobe.exe
+版本: ffmpeg version N-127900-ge2798d5cad-20261021 Copyright (c) 2000-2026 the FFmpeg developers
+探测样例: 无限星空 (1).mp4 → 512×768 H264 + AAC 音频 · 时长 01:38
+结论: 可用，音视频转换标签能直接转码

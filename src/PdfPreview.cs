@@ -123,6 +123,38 @@ namespace AfmEst
             }
         }
 
+        // 视频封面（打开时不动播放器、只贴一张系统缩略图当“海报”）：
+        // 强制 SIIGBF_THUMBNAILONLY，拿不到真缩略图就返回 null，绝不把文件类型图标当画面
+        public static Image TryShellVideoPoster(string path, int max)
+        {
+            IntPtr hbmp = IntPtr.Zero;
+            object item = null;
+            try
+            {
+                var iid = typeof(IShellItemImageFactory).GUID;
+                object o;
+                int hr = SHCreateItemFromParsingName(path, IntPtr.Zero, ref iid, out o);
+                if (hr != 0 || o == null) return null;
+                item = o;
+                var f = (IShellItemImageFactory)o;
+                SIZE sz;
+                sz.cx = max; sz.cy = max;
+                hr = f.GetImage(sz, 0x8 /*SIIGBF_THUMBNAILONLY*/, out hbmp);
+                if (hr != 0 || hbmp == IntPtr.Zero) return null;
+                using (var bmp = Image.FromHbitmap(hbmp))
+                {
+                    if (bmp.Width < 128 && bmp.Height < 128) return null;    // 太小，基本是图标
+                    return new Bitmap(bmp);
+                }
+            }
+            catch { return null; }
+            finally
+            {
+                if (hbmp != IntPtr.Zero) DeleteObject(hbmp);
+                if (item != null) Marshal.ReleaseComObject(item);
+            }
+        }
+
         [StructLayout(LayoutKind.Sequential)]
         struct SIZE { public int cx; public int cy; }
 

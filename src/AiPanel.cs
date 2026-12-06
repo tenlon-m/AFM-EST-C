@@ -14,6 +14,7 @@ namespace AfmEst
     {
         public string Role;
         public string Content;
+        public List<string> Images;     // 图像 data URI，只随当前这一轮发送（下一轮自动清空，避免重复上传）
         public ChatMessage(string role, string content) { Role = role; Content = content; }
     }
 
@@ -122,7 +123,24 @@ namespace AfmEst
             var body = new Dictionary<string, object>();
             body["model"] = cfg.Model;
             var arr = new List<object>();
-            foreach (var m in messages) arr.Add(new Dictionary<string, object> { { "role", m.Role }, { "content", m.Content } });
+            foreach (var m in messages)
+            {
+                if (m.Images != null && m.Images.Count > 0)
+                {
+                    // 多模态：content 变成 [文字段, 图像段...]，图像用 data URI 直接内嵌（Ollama 的 /v1 与 OpenAI 都认）
+                    var parts = new List<object>();
+                    if (!string.IsNullOrEmpty(m.Content))
+                        parts.Add(new Dictionary<string, object> { { "type", "text" }, { "text", m.Content } });
+                    foreach (string uri in m.Images)
+                        parts.Add(new Dictionary<string, object>
+                        {
+                            { "type", "image_url" },
+                            { "image_url", new Dictionary<string, object> { { "url", uri } } }
+                        });
+                    arr.Add(new Dictionary<string, object> { { "role", m.Role }, { "content", parts } });
+                }
+                else arr.Add(new Dictionary<string, object> { { "role", m.Role }, { "content", m.Content } });
+            }
             body["messages"] = arr;
             body["temperature"] = cfg.Temperature;
             body["max_tokens"] = cfg.MaxTokens;
@@ -394,7 +412,7 @@ namespace AfmEst
     /// <summary>把选中的单个/多个文件拼成发送给模型的上下文（纯文本预算裁剪）。</summary>
     public static class AiContext
     {
-        public static string Build(List<string> files)
+        public static string Build(List<string> files, int imagesSent)
         {
             if (files == null || files.Count == 0) return "";
             var sb = new StringBuilder();
@@ -413,7 +431,10 @@ namespace AfmEst
                     string ext = Path.GetExtension(f).ToLowerInvariant();
                     if (ext == ".png" || ext == ".jpg" || ext == ".jpeg" || ext == ".gif" || ext == ".bmp" || ext == ".ico" || ext == ".webp")
                     {
-                        sb.AppendLine("（图片文件，" + Fmt.Size(fi.Length) + "；当前模型为文本模式，未发送图像内容）");
+                        if (imagesSent > 0)
+                            sb.AppendLine("（图片文件，" + Fmt.Size(fi.Length) + "；已作为图像数据随本条消息发送，请直接看图回答）");
+                        else
+                            sb.AppendLine("（图片文件，" + Fmt.Size(fi.Length) + "；未发送图像内容）");
                         continue;
                     }
                     if (TextFile.IsText(f))
@@ -445,7 +466,7 @@ namespace AfmEst
         Button _btnConfig, _btnManage, _btnRefreshModels;
         Label _lblFiles;
         Button _btnClearFiles, _btnAttach;
-        RichTextBox _chat;
+        SmoothChatBox _chat;
         TextBox _input;
         Button _btnSend, _btnStop, _btnClearChat;
         ComboBox _cbTemplate;
@@ -501,7 +522,7 @@ namespace AfmEst
             attachBar.Controls.Add(_btnClearFiles);
             attachBar.Controls.Add(_btnAttach);
 
-            _chat = new RichTextBox
+            _chat = new SmoothChatBox
             {
                 Dock = DockStyle.Fill,
                 ReadOnly = true,
@@ -696,6 +717,7 @@ namespace AfmEst
         public int AttachedCount { get { return _files.Count; } }
         public string AttachedLabel { get { return _lblFiles.Text; } }
         public string StatusText { get { return _status.Text; } }   // 自检用：面板状态行文字
+        public int ChatScrollPosition { get { return _chat.ScrollPosition; } }   // 自检用：对话区滚动位置
 
         void UpdateFileLabel()
         {
@@ -761,13 +783,51 @@ namespace AfmEst
 
         void Append(string text, Color color, Font font, bool newLine)
         {
-            _chat.SelectionStart = _chat.TextLength;
-            _chat.SelectionLength = 0;
-            _chat.SelectionColor = color;
-            _chat.SelectionFont = font;
-            _chat.AppendText(text + (newLine ? "\r\n" : ""));
-            _chat.SelectionStart = _chat.TextLength;
-            _chat.ScrollToCaret();
+            // 整批落字 + 一次滚动：流式输出时不再逐字重排、不再来回抖
+            _chat.AppendSmooth(text + (newLine ? "\r\n" : ""), color, font);
+        }
+
+        // 当前模型读不了图时给的提示：能力按本机服务实际返回判断，候选模型取本机已装的，不写死任何模型名
+        public string VisionHintFor(string model)
+        {
+            var cfg = AppConfig.Ai.Clone();
+            bool? cap = AiImage.QueryVision(cfg, model);
+            bool vision = cap.HasValue ? cap.Value : AiImage.IsVisionModel(model);
+            if (vision) return "";
+
+            var installed = KnownModels();
+            var cand = AiImage.InstalledVisionModels(cfg, installed, model, 3);
+            string head = cap.HasValue
+                ? "[注意] 当前模型“" + model + "”在本机服务里没有图像（vision）能力，图片内容它读不到。"
+                : "[注意] 当前模型“" + model + "”看不出有图像能力，图片内容多半读不到。";
+            string tail = cand.Count > 0
+                ? "本机已装能读图的模型：" + string.Join("、", cand.ToArray()) + " —— 在「AI 配置」里换成它再问即可。\r\n"
+                : "本机当前没有检测到能读图的模型，可在「模型管理」里获取一个带视觉能力的模型后再问。\r\n";
+            return head + "\r\n" + tail;
+        }
+
+        // 本机已安装的模型名（优先用界面里已加载的列表，没有就现查一次）
+        public List<string> KnownModels()
+        {
+            var list = new List<string>();
+            foreach (object o in _cbModel.Items)
+            {
+                string s = Convert.ToString(o);
+                if (!string.IsNullOrEmpty(s) && !list.Contains(s)) list.Add(s);
+            }
+            if (list.Count == 0)
+            {
+                try
+                {
+                    var cfg = AppConfig.Ai.Clone();
+                    List<AiModelInfo> models = null;
+                    try { models = AiClient.ListModels(cfg); } catch { }
+                    if (models == null) { try { models = AiClient.OllamaTags(cfg); } catch { } }
+                    if (models != null) foreach (var m in models) if (!string.IsNullOrEmpty(m.Id) && !list.Contains(m.Id)) list.Add(m.Id);
+                }
+                catch { }
+            }
+            return list;
         }
 
         void Send()
@@ -786,16 +846,44 @@ namespace AfmEst
             string question = userText.Length > 0 ? userText : tpl;
             if (userText.Length > 0 && tpl.Length > 0) question = tpl + "\n\n补充要求：" + userText;
 
-            string context = BuildContext(_files);
+            // 图片附件：挑出图片，压成 data URI 后随消息发送（模型能看图，才谈得上“解读图片”）
+            var imgPaths = new List<string>();
+            int imgExtra = 0;
+            foreach (string f in _files)
+            {
+                if (!AiImage.IsImage(f)) continue;
+                if (imgPaths.Count >= AiImage.MaxImages) { imgExtra++; continue; }
+                imgPaths.Add(f);
+            }
+            bool vision = AiImage.IsVisionModel(AppConfig.Ai.Model);
+            // 更准：先问本机服务这个模型到底带不带 vision，问不出来才按名字猜
+            bool? capVision = AiImage.QueryVision(AppConfig.Ai.Clone(), AppConfig.Ai.Model);
+            if (capVision.HasValue) vision = capVision.Value;
+            bool capVisionFinal = vision;
+
+            string context = BuildContext(_files, vision ? imgPaths.Count : 0);
             var content = new StringBuilder();
             if (context.Length > 0) content.Append(context).Append("\r\n\r\n");
             content.Append(question);
 
-            _history.Add(new ChatMessage("user", content.ToString()));
+            var userMsg = new ChatMessage("user", content.ToString());
+            _history.Add(userMsg);
             if (_history.Count > 12) _history.RemoveRange(0, _history.Count - 12);
+            // 只让本轮带上图像，历史里的旧图不再重复上传
+            foreach (var h in _history) if (h != userMsg) h.Images = null;
 
             Append("\r\n你  ·  " + DateTime.Now.ToString("HH:mm") + "\r\n", Theme.P.Accent, new Font("Microsoft YaHei UI", 9f, FontStyle.Bold), true);
-            Append(_files.Count > 0 ? "[附带 " + _files.Count + " 个文件] " + question : question, Theme.P.Text, new Font("Microsoft YaHei UI", 9.5f), true);
+            string tag = _files.Count > 0 ? "[附带 " + _files.Count + " 个文件" + (vision && imgPaths.Count > 0 ? " · 其中图片 " + imgPaths.Count + " 张，图像随消息发送" : "") + "] " : "";
+            Append(tag + question, Theme.P.Text, new Font("Microsoft YaHei UI", 9.5f), true);
+            if (imgPaths.Count > 0)
+            {
+                string hint = VisionHintFor(AppConfig.Ai.Model);
+                if (hint.Length > 0)
+                    Append(hint, Color.FromArgb(190, 110, 20), new Font("Microsoft YaHei UI", 9f), true);
+            }
+            if (imgExtra > 0)
+                Append("[提示] 一次最多发送 " + AiImage.MaxImages + " 张图片，" + imgExtra + " 张未发送。\r\n",
+                       Theme.P.SubtleText, new Font("Microsoft YaHei UI", 9f), true);
             Append("AI  ·  " + AppConfig.Ai.Model + "\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 9f, FontStyle.Bold), true);
 
             _assistantStart = -1;
@@ -824,6 +912,32 @@ namespace AfmEst
                 string answer = "";
                 try
                 {
+                    if (capVisionFinal && imgPaths.Count > 0)
+                    {
+                        var uris = new List<string>();
+                        var notes = new List<string>();
+                        foreach (string p in imgPaths)
+                        {
+                            try
+                            {
+                                long bytes; string note;
+                                uris.Add(AiImage.Encode(p, out bytes, out note));
+                                notes.Add(Path.GetFileName(p) + "：" + note);
+                            }
+                            catch (Exception ex) { notes.Add(Path.GetFileName(p) + " 发送失败（" + ex.Message + "）"); }
+                        }
+                        userMsg.Images = uris;
+                        string info = string.Join("；", notes.ToArray());
+                        try
+                        {
+                            BeginInvoke(new Action(delegate
+                            {
+                                _status.Text = uris.Count > 0 ? "已随消息发送 " + uris.Count + " 张图片 · " + info : "图片未能发送 · " + info;
+                            }));
+                        }
+                        catch { }
+                    }
+
                     answer = AiClient.Chat(cfg, msgs, delegate (string delta)
                     {
                         lock (_bufLock) _buffer.Append(delta);
@@ -854,11 +968,33 @@ namespace AfmEst
             _input.Text = question ?? "";
             Send();
         }
+
+        // —— 自检用：按模板提问（0 自由提问 · 1 解析文件 · 2 对比文件 · 3 代码审查 · 4 内容摘要 · 5 提取要点/TODO）
+        public string SelfTestTemplateNames()
+        {
+            return string.Join(" / ", _cbTemplate.Items.Cast<object>().Select(o => Convert.ToString(o)).ToArray());
+        }
+        public string SelfTestTemplatePrompt(int index)
+        {
+            int old = _cbTemplate.SelectedIndex;
+            _cbTemplate.SelectedIndex = Math.Max(0, Math.Min(_cbTemplate.Items.Count - 1, index));
+            string p = TemplatePrompt();
+            _cbTemplate.SelectedIndex = old;
+            return p;
+        }
+        public void SelfTestAskTemplate(int index, string question)
+        {
+            _cbTemplate.SelectedIndex = Math.Max(0, Math.Min(_cbTemplate.Items.Count - 1, index));
+            _input.Text = question ?? "";
+            Send();
+        }
         public string SelfTestTranscript() { return _chat.Text; }
         public string SelfTestStatus() { return _status.Text; }
         void OnDone(string answer, string error)
         {
             FlushBuffer();
+            // 图片只发这一轮，答完就释放，别一直占着几 MB 的 base64
+            foreach (var h in _history) h.Images = null;
             _flushTimer.Stop();
             _busy = false;
             _btnSend.Enabled = true;
@@ -882,8 +1018,24 @@ namespace AfmEst
             {
                 string hint;
                 if (_lastFinish == "length")
+                {
+                    // 建议里也不写死模型名：从本机列表里挑一个不带思考的，挑不出来就说“换一个”
+                    var nonThink = new List<string>();
+                    foreach (object o in _cbModel.Items)
+                    {
+                        string s = Convert.ToString(o);
+                        if (string.IsNullOrEmpty(s) || nonThink.Contains(s)) continue;
+                        if (string.Equals(s, AppConfig.Ai.Model, StringComparison.OrdinalIgnoreCase)) continue;
+                        if (AiTuner.IsThinking(s)) continue;
+                        nonThink.Add(s);
+                        if (nonThink.Count >= 3) break;
+                    }
                     hint = "模型把输出额度全部用在了思考过程上，正式回答被截断为空。\n" +
-                           "处理办法：打开「AI 配置」把“最大输出 tokens”调大（例如 4096），或改用不做长思考的模型（如 qwen2.5-coder）。";
+                           "处理办法：打开「AI 配置」把“最大输出 tokens”调大（例如 4096）" +
+                           (nonThink.Count > 0
+                               ? "，或换成本机另一个不做长思考的模型：" + string.Join("、", nonThink.ToArray()) + "。"
+                               : "，或换一个不做长思考的模型。");
+                }
                 else if (_thinkText.Length > 0)
                     hint = "模型只返回了思考过程，没有给出正式回答。可把“最大输出 tokens”调大后重试，或换一个不做思考的模型。";
                 else
@@ -904,25 +1056,32 @@ namespace AfmEst
                 if (_thinkBuffer.Length > 0) { think = _thinkBuffer.ToString(); _thinkBuffer.Clear(); }
                 if (_buffer.Length == 0) chunk = null; else { chunk = _buffer.ToString(); _buffer.Clear(); }
             }
-            // 思考型模型（qwen3 等）的推理过程：先以暗色斜体显示，避免“界面半天没反应”
-            if (!string.IsNullOrEmpty(think))
+            _chat.BeginBatch();      // 一批（思考块 + 正文）只重绘一次，滚动也只发生一次
+            try
             {
-                if (!_thinkHeader)
+                // 思考型模型（qwen3 等）的推理过程：先以暗色斜体显示，避免“界面半天没反应”
+                if (!string.IsNullOrEmpty(think))
                 {
-                    _thinkHeader = true;
-                    Append("（思考过程，仅供参考）\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 8.5f, FontStyle.Italic), true);
+                    if (!_thinkHeader)
+                    {
+                        _thinkHeader = true;
+                        Append("（思考过程，仅供参考）\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 8.5f, FontStyle.Italic), true);
+                    }
+                    _thinkText.Append(think);
+                    Append(think, Theme.P.SubtleText, new Font("Microsoft YaHei UI", 8.5f, FontStyle.Italic), false);
                 }
-                _thinkText.Append(think);
-                Append(think, Theme.P.SubtleText, new Font("Microsoft YaHei UI", 8.5f, FontStyle.Italic), false);
+                if (!string.IsNullOrEmpty(chunk))
+                {
+                    if (_assistantText.Length == 0)
+                    {
+                        _assistantStart = _chat.TextLength;   // 正式回答从这里开始，格式化时只重排这一段
+                        if (_thinkHeader) Append("\r\n", Theme.P.Text, new Font("Microsoft YaHei UI", 9.5f), false);
+                    }
+                    _assistantText.Append(chunk);
+                    Append(chunk, Theme.P.Text, new Font("Microsoft YaHei UI", 9.5f), false);
+                }
             }
-            if (string.IsNullOrEmpty(chunk)) return;
-            if (_assistantText.Length == 0)
-            {
-                _assistantStart = _chat.TextLength;   // 正式回答从这里开始，格式化时只重排这一段
-                if (_thinkHeader) Append("\r\n", Theme.P.Text, new Font("Microsoft YaHei UI", 9.5f), false);
-            }
-            _assistantText.Append(chunk);
-            Append(chunk, Theme.P.Text, new Font("Microsoft YaHei UI", 9.5f), false);
+            finally { _chat.EndBatch(); }
         }
 
         void ReformatAssistant(string text)
@@ -930,14 +1089,23 @@ namespace AfmEst
             if (_assistantStart < 0) return;
             try
             {
-                _chat.Select(_assistantStart, _chat.TextLength - _assistantStart);
-                _chat.SelectedText = "";
-                _chat.SelectionStart = _assistantStart;
-                AppendMarkdown(text);
-                _chat.SelectionStart = _chat.TextLength;
-                _chat.ScrollToCaret();
+                _chat.BeginBatch();
+                // 只读文本框里改 SelectedText 是无效的（旧实现因此把回答显示了两遍），先临时放开只读
+                bool ro = _chat.ReadOnly;
+                try
+                {
+                    _chat.ReadOnly = false;
+                    int start = Math.Min(_assistantStart, _chat.TextLength);
+                    _chat.Select(start, _chat.TextLength - start);
+                    _chat.SelectedText = "";
+                    _chat.SelectionStart = start;
+                    AppendMarkdown(text);
+                    _chat.ResetScrollState();
+                }
+                finally { _chat.ReadOnly = ro; }
             }
             catch (Exception ex) { Log.Warn("格式化回复失败: " + ex.Message); }
+            finally { _chat.EndBatch(); }
         }
 
         void AppendMarkdown(string md)
@@ -959,6 +1127,13 @@ namespace AfmEst
                 if (line.StartsWith("#"))
                 {
                     Append(line.TrimStart('#').Trim() + "\r\n", Theme.P.Text, new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold), false);
+                    continue;
+                }
+                string t = line.Trim();
+                // --- / *** / ___ 这种分隔线不要原样露出来，画一条细线代替
+                if (t.Length >= 3 && (t.All(ch => ch == '-') || t.All(ch => ch == '*') || t.All(ch => ch == '_')))
+                {
+                    Append("─".PadRight(Math.Min(40, Math.Max(12, t.Length * 4)), '─') + "\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 8.5f), false);
                     continue;
                 }
                 AppendInline(line + "\r\n");
@@ -993,9 +1168,9 @@ namespace AfmEst
             }
         }
 
-        string BuildContext(List<string> files)
+        string BuildContext(List<string> files, int imagesSent)
         {
-            return AiContext.Build(files);
+            return AiContext.Build(files, imagesSent);
         }
 
         public void StopStreaming()

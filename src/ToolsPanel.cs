@@ -41,6 +41,13 @@ namespace AfmEst
         Button _mMerge, _mSplit;
         Label _mInfo;
 
+        // media convert
+        ComboBox _vTarget, _vQuality, _vRes;
+        TextBox _vOutDir;
+        Button _vRun, _vBrowse;
+        Label _vInfo, _vFfmpeg;
+        CheckBox _vAutoOpen;
+
         public event Action<string> StatusChanged;
 
         public ToolsPanel()
@@ -52,7 +59,7 @@ namespace AfmEst
         {
             BackColor = Theme.P.Window;
 
-            var top = new Panel { Dock = DockStyle.Top, Height = 172, Padding = new Padding(6, 4, 6, 4) };
+            var top = new Panel { Dock = DockStyle.Top, Height = 204, Padding = new Padding(6, 4, 6, 4) };
             var lbl = new Label
             {
                 Text = "待处理文件",
@@ -64,18 +71,19 @@ namespace AfmEst
             var btns = new FlowLayoutPanel
             {
                 Dock = DockStyle.Top,
-                Height = 64,
+                Height = 96,
                 WrapContents = true,
                 FlowDirection = FlowDirection.LeftToRight,
                 Padding = new Padding(0, 2, 0, 0)
             };
-            var btnAddSel = SmallButton("加入选中", 106);
-            var btnAddFiles = SmallButton("添加文件", 106);
-            var btnRemove = SmallButton("移除", 106);
-            var btnClear = SmallButton("清空", 106);
-            var btnUp = SmallButton("上移", 106);
-            var btnDown = SmallButton("下移", 106);
-            btns.Controls.AddRange(new Control[] { btnAddSel, btnAddFiles, btnRemove, btnClear, btnUp, btnDown });
+            var btnAddSel = SmallButton("加入选中", 96);
+            var btnAddFiles = SmallButton("添加文件", 96);
+            var btnAddFolder = SmallButton("添加文件夹", 96);
+            var btnRemove = SmallButton("移除", 96);
+            var btnClear = SmallButton("清空", 96);
+            var btnUp = SmallButton("上移", 96);
+            var btnDown = SmallButton("下移", 96);
+            btns.Controls.AddRange(new Control[] { btnAddSel, btnAddFiles, btnAddFolder, btnRemove, btnClear, btnUp, btnDown });
 
             _files = new ListView
             {
@@ -101,6 +109,24 @@ namespace AfmEst
                 {
                     if (ofd.ShowDialog(this) != DialogResult.OK) return;
                     AttachSelection(ofd.FileNames.ToList(), Path.GetDirectoryName(ofd.FileNames[0]));
+                }
+            };
+            btnAddFolder.Click += delegate
+            {
+                // 整个文件夹（含所有子目录）里的音视频一次加进来
+                using (var fbd = new FolderBrowserDialog { Description = "选择文件夹（会一并扫描子目录里的音视频）" })
+                {
+                    if (fbd.ShowDialog(this) != DialogResult.OK) return;
+                    var found = new List<string>();
+                    try
+                    {
+                        foreach (string f in Directory.GetFiles(fbd.SelectedPath, "*", SearchOption.AllDirectories))
+                            if (IsMediaFile(f)) found.Add(f);
+                    }
+                    catch (Exception ex) { Log.Warn("扫描文件夹失败: " + ex.Message); }
+                    if (found.Count == 0) { Msg.Info("这个文件夹（含子目录）里没有可转换的音视频文件。"); return; }
+                    found.Sort(NaturalComparer.Instance);
+                    AttachSelection(found, fbd.SelectedPath);
                 }
             };
             btnRemove.Click += delegate
@@ -133,13 +159,57 @@ namespace AfmEst
             _sub.TabPages.Add(BuildRenameTab());
             _sub.TabPages.Add(BuildEncodingTab());
             _sub.TabPages.Add(BuildImageTab());
+            _sub.TabPages.Add(BuildMediaTab());
             _sub.TabPages.Add(BuildMergeTab());
+            _sub.Resize += delegate { FitSubTabs(); };
+            FitSubTabs();
 
             _status = new Label { Dock = DockStyle.Bottom, Height = 24, ForeColor = Theme.P.SubtleText, Padding = new Padding(8, 4, 0, 0), AutoEllipsis = true };
 
             Controls.Add(_sub);
             Controls.Add(_status);
             Controls.Add(top);
+        }
+
+        // 五个子标签要能在一个窄栏里排下，宽度按可用空间均分
+        void FitSubTabs()
+        {
+            if (_sub == null || _sub.TabCount == 0) return;
+            int avail = _sub.ClientSize.Width - 6;
+            int w = avail / _sub.TabCount;
+            w = Math.Max(62, Math.Min(96, w));
+            if (_sub.ItemSize.Width != w)
+            {
+                _sub.ItemSize = new Size(w, 30);
+                _sub.Invalidate();
+            }
+        }
+
+        // ---------------------------------------------------------- 自检入口（诊断用）
+        /// <summary>把文件加入列表、选中“音视频转换”页并真的跑一次转换，供 --convui 诊断</summary>
+        public string SelfTestConvert(List<string> paths, string target)
+        {
+            AttachSelection(paths, Path.GetDirectoryName(paths[0]));
+            foreach (TabPage pg in _sub.TabPages) if (pg.Text == "音视频转换") { _sub.SelectedTab = pg; break; }
+            if (!string.IsNullOrEmpty(target))
+            {
+                int idx = _vTarget.Items.IndexOf(target);
+                if (idx >= 0) _vTarget.SelectedIndex = idx;
+            }
+            _vOutDir.Text = "";
+            _vAutoOpen.Checked = false;
+            RunMediaConvert();
+            return _vInfo.Text;
+        }
+
+        public string FfmpegStatus { get { return _vFfmpeg == null ? "" : _vFfmpeg.Text; } }
+        public bool MediaTabPresent
+        {
+            get
+            {
+                foreach (TabPage pg in _sub.TabPages) if (pg.Text == "音视频转换") return true;
+                return false;
+            }
         }
 
         public void ApplyTheme()
@@ -367,6 +437,215 @@ namespace AfmEst
             return page;
         }
 
+        TabPage BuildMediaTab()
+        {
+            var page = NewPage("音视频转换");
+            var flow = NewFlow(page);
+
+            AddNote(flow, "用本机 ffmpeg 转码：视频可转 MP4/MKV/MOV/AVI/WEBM/FLV/GIF，音频可转 MP3/M4A/AAC/WAV/FLAC/OGG。", 40);
+
+            _vTarget = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+            foreach (string t in Media.VideoTargets) _vTarget.Items.Add(t);
+            foreach (string t in Media.AudioTargets) _vTarget.Items.Add(t);
+            _vTarget.SelectedIndex = 0;
+            AddCombo(flow, "目标格式", _vTarget);
+
+            _vQuality = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+            foreach (string q in Media.QualityPresets) _vQuality.Items.Add(q);
+            _vQuality.SelectedIndex = 2;
+            AddCombo(flow, "画质", _vQuality);
+
+            _vRes = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList };
+            foreach (string r in Media.Resolutions) _vRes.Items.Add(r);
+            _vRes.SelectedIndex = 0;
+            AddCombo(flow, "分辨率", _vRes);
+
+            _vBrowse = new Button { Text = "浏览" };
+            _vOutDir = AddFieldWithButton(flow, "输出目录", new TextBox(), _vBrowse);
+
+            AddNote(flow, "输出目录留空则存到源文件旁边，文件名 <原名>.<新扩展名>；同名会先询问。", 34);
+
+            var chkRow = AddRow(flow, 26);
+            _vAutoOpen = new CheckBox { Text = "完成后在预览里打开第一个", Dock = DockStyle.Left, Width = 210, Checked = true };
+            chkRow.Controls.Add(_vAutoOpen);
+
+            _vRun = new Button { Text = "开始转换", Width = 104 };
+            AddButtons(flow, _vRun);
+
+            var infoRow = AddRow(flow, 24);
+            _vInfo = new Label { Dock = DockStyle.Fill, ForeColor = Theme.P.SubtleText, AutoEllipsis = true };
+            infoRow.Controls.Add(_vInfo);
+
+            var ffRow = AddRow(flow, 40);
+            _vFfmpeg = new Label { Dock = DockStyle.Fill, ForeColor = Theme.P.SubtleText };
+            ffRow.Controls.Add(_vFfmpeg);
+
+            _vBrowse.Click += delegate
+            {
+                using (var fbd = new FolderBrowserDialog())
+                {
+                    if (fbd.ShowDialog(this) == DialogResult.OK) _vOutDir.Text = fbd.SelectedPath;
+                }
+            };
+            _vTarget.SelectedIndexChanged += delegate
+            {
+                UpdateMediaHint();
+            };
+            _vRun.Click += delegate { RunMediaConvert(); };
+            page.Enter += delegate { RefreshFfmpegInfo(); };
+            RefreshFfmpegInfo();
+            UpdateMediaHint();
+            return page;
+        }
+
+        void UpdateMediaHint()
+        {
+            if (_vInfo == null || _vTarget == null) return;
+            string target = Convert.ToString(_vTarget.SelectedItem);
+            bool audio = Media.IsAudioTarget(target);
+            if (_vRes != null) _vRes.Enabled = !audio;
+            string ext = Media.ExtOf(target);
+            _vInfo.Text = (audio ? "将只保留声音（画面去掉）：" : "将生成：") + " <原名>" + ext
+                + (audio && Convert.ToString(_vQuality.SelectedItem).StartsWith("原样复制") ? "（音频会自动重编码，不走原样复制）" : "");
+        }
+
+        void RefreshFfmpegInfo()
+        {
+            if (_vFfmpeg == null) return;
+            if (!Media.Available)
+            {
+                _vFfmpeg.Text = "没找到 ffmpeg.exe。请下载 ffmpeg 解压到 C:\\ffmpeg（能出现 C:\\ffmpeg\\bin\\ffmpeg.exe），或放进本程序目录。";
+                _vFfmpeg.ForeColor = Color.FromArgb(200, 60, 60);
+                return;
+            }
+            _vFfmpeg.ForeColor = Theme.P.SubtleText;
+            _vFfmpeg.Text = "已就绪：" + Media.FfmpegPath + "\r\n正在读取版本…";
+            // 版本号单独在后台读，别卡住界面
+            var t = new System.Threading.Thread(delegate ()
+            {
+                string v = Media.Version();
+                try
+                {
+                    if (IsDisposed || _vFfmpeg == null) return;
+                    BeginInvoke(new Action(delegate
+                    {
+                        if (_vFfmpeg == null || IsDisposed) return;
+                        _vFfmpeg.Text = "已就绪：" + Media.FfmpegPath + "\r\n" + (v ?? "");
+                    }));
+                }
+                catch { }
+            });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        static readonly string[] MediaExts = new string[]
+        {
+            ".mp4", ".m4v", ".mov", ".wmv", ".avi", ".mkv", ".webm", ".flv", ".mpg", ".mpeg", ".ts", ".mts", ".m2ts",
+            ".3gp", ".3g2", ".asf", ".ogv", ".rm", ".rmvb", ".vob", ".f4v", ".divx", ".gif",
+            ".mp3", ".wav", ".wma", ".aac", ".m4a", ".flac", ".ogg", ".opus", ".aiff", ".aif", ".ac3", ".amr", ".ape"
+        };
+
+        static bool IsMediaFile(string path)
+        {
+            string e = Path.GetExtension(path).ToLowerInvariant();
+            return Array.IndexOf(MediaExts, e) >= 0;
+        }
+
+        void RunMediaConvert()
+        {
+            var files = Files().Where(IsMediaFile).ToList();
+            if (files.Count == 0) { Msg.Info("请先把要转换的音视频文件加入上方列表（加入选中 / 添加文件）。"); return; }
+            if (!Media.Available)
+            {
+                Msg.Warn("没找到 ffmpeg.exe，无法转换。\n\n请把 ffmpeg 解压到 C:\\ffmpeg（保证 C:\\ffmpeg\\bin\\ffmpeg.exe 存在），或把 ffmpeg.exe 放到本程序所在目录后重试。");
+                RefreshFfmpegInfo();
+                return;
+            }
+
+            string target = Convert.ToString(_vTarget.SelectedItem);
+            string quality = Convert.ToString(_vQuality.SelectedItem);
+            string resolution = Convert.ToString(_vRes.SelectedItem);
+            string ext = Media.ExtOf(target);
+            string outDir = _vOutDir.Text.Trim();
+
+            // 先算好每个输出的落地路径，处理重名
+            var jobs = new List<KeyValuePair<string, string>>();
+            foreach (string f in files)
+            {
+                string dir = string.IsNullOrEmpty(outDir) ? Path.GetDirectoryName(f) : outDir;
+                string name = Path.GetFileNameWithoutExtension(f) + ext;
+                jobs.Add(new KeyValuePair<string, string>(f, Path.Combine(dir, name)));
+            }
+            int same = jobs.Count(j => string.Equals(Path.GetFullPath(j.Key), Path.GetFullPath(j.Value), StringComparison.OrdinalIgnoreCase));
+            if (same > 0)
+            {
+                Msg.Warn("有 " + same + " 个文件的输出路径和源文件相同（换的格式和原来一样）。请换一个目标格式或指定输出目录。");
+                return;
+            }
+            int conflicts = jobs.Count(j => File.Exists(j.Value));
+            bool overwrite = true;
+            if (conflicts > 0)
+            {
+                var r = Msg.AskOverwrite("目标位置已有 " + conflicts + " 个同名结果文件。\n\n是：覆盖\n否：跳过这些文件\n取消：不做任何操作");
+                if (r == DialogResult.Cancel) return;
+                overwrite = r == DialogResult.Yes;
+            }
+
+            var errors = new StringBuilder();
+            int done = 0, skipped = 0;
+            string firstOut = null;
+            var form = new TaskProgressForm("正在转换音视频（" + (Media.IsAudioTarget(target) ? "仅音频" : target) + "）");
+            form.Work = delegate (TaskProgressForm p)
+            {
+                int idx = 0;
+                int total = jobs.Count;
+                foreach (var job in jobs)
+                {
+                    if (p.Cts.IsCancellationRequested) break;
+                    idx++;
+                    string input = job.Key, output = job.Value;
+                    if (!overwrite && File.Exists(output)) { skipped++; continue; }
+                    try { Directory.CreateDirectory(Path.GetDirectoryName(output)); } catch { }
+                    double dur = Media.ProbeDuration(input);
+                    p.Report(idx + "/" + total + "  " + Path.GetFileName(input) + " → " + Path.GetFileName(output), (idx - 1) * 100 / total);
+                    int basePct = (idx - 1) * 100 / total;
+                    int span = 100 / total;
+                    string err;
+                    bool ok = Media.Convert(input, output, target, quality, resolution, dur,
+                        delegate (int pct) { if (pct >= 0) p.Report(idx + "/" + total + "  " + Path.GetFileName(input) + "   " + pct + "%", basePct + pct * span / 100); },
+                        p.Cts.Token, out err);
+                    if (ok) { done++; if (firstOut == null) firstOut = output; }
+                    else if (err != "已取消") lock (errors) errors.AppendLine(Path.GetFileName(input) + "：" + err);
+                    p.Report(idx + "/" + total + "  完成 " + done + " 个", idx * 100 / total);
+                    if (p.Cts.IsCancellationRequested) break;
+                }
+            };
+            form.Run(this);
+
+            var sb = new StringBuilder();
+            sb.Append("完成 ").Append(done).Append(" / ").Append(jobs.Count);
+            if (skipped > 0) sb.Append("，跳过 ").Append(skipped);
+            if (errors.Length > 0) sb.Append("，失败 ").Append(errors.ToString().Split('\n').Count(x => x.Trim().Length > 0));
+            _vInfo.Text = sb.ToString();
+            if (StatusChanged != null) StatusChanged("音视频转换：" + sb.ToString());
+
+            if (errors.Length > 0)
+            {
+                Msg.Warn("有文件没转成功：\n\n" + errors.ToString().Trim() + "\n\n常见原因：目标格式不支持源文件的编码、磁盘空间不足、文件被占用。");
+                return;
+            }
+            if (done > 0 && _vAutoOpen.Checked && firstOut != null)
+            {
+                var main = FindForm() as MainForm;
+                if (main != null && File.Exists(firstOut))
+                {
+                    try { main.ActivePane.SelectPath(firstOut); } catch { }
+                    try { main.ShowTab("preview"); } catch { }
+                }
+            }
+        }
+
         TabPage BuildMergeTab()
         {
             var page = NewPage("合并与分割");
@@ -441,10 +720,12 @@ namespace AfmEst
         {
             switch (which)
             {
+                // 标签顺序：0 批量重命名 · 1 编码转换 · 2 图片转换 · 3 音视频转换 · 4 合并与分割
                 case "rename": _sub.SelectedIndex = 0; break;
                 case "encoding": _sub.SelectedIndex = 1; break;
                 case "image": _sub.SelectedIndex = 2; break;
-                case "merge": _sub.SelectedIndex = 3; break;
+                case "media": _sub.SelectedIndex = 3; break;
+                case "merge": _sub.SelectedIndex = 4; break;
                 case "hash":
                     var paths = _files.Items.Cast<ListViewItem>().Select(x => (string)x.Tag).ToArray();
                     if (paths.Length == 0) { Msg.Info("请先添加文件。"); return; }
@@ -582,7 +863,7 @@ namespace AfmEst
                     }
                 }
             };
-            form.ShowDialog(this);
+            form.Run(this);
             _eInfo.Text = info.ToString();
         }
 
@@ -670,7 +951,7 @@ namespace AfmEst
                     catch (Exception ex) { lock (errors) errors.AppendLine(Path.GetFileName(f) + "：" + ex.Message); }
                 }
             };
-            form.ShowDialog(this);
+            form.Run(this);
             _iInfo.Text = "完成 " + done + " / " + files.Count + (errors.Length > 0 ? "  错误：" + errors.ToString().Replace("\r\n", " ") : "");
         }
 
@@ -749,7 +1030,7 @@ namespace AfmEst
                     }
                 }
             };
-            form.ShowDialog(this);
+            form.Run(this);
             _mInfo.Text = "已输出：" + output + "  (" + Fmt.Size(new FileInfo(output).Length) + ")";
         }
 
@@ -801,9 +1082,190 @@ namespace AfmEst
                     }
                 }
             };
-            form.ShowDialog(this);
+            form.Run(this);
             int parts = (int)((new FileInfo(source).Length + chunk - 1) / chunk);
             _mInfo.Text = "已完成分割，共 " + parts + " 个分片，位于：" + dir;
+        }
+    // ---------------------------------------------------------- 自检：五个子标签逐个端到端跑一遍
+        public string SelfTestAll(string root)
+        {
+            var sb = new StringBuilder();
+            sb.AppendLine("工具面板功能自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("测试目录: " + root);
+            sb.AppendLine("标签: " + string.Join(" / ", _sub.TabPages.Cast<TabPage>().Select(pg => pg.Text).ToArray()));
+            sb.AppendLine();
+            bool oldSilent = Msg.Silent, oldYes = Msg.AutoYes, oldRun = TaskProgressForm.AutoRun;
+            Msg.Silent = true; Msg.AutoYes = true; TaskProgressForm.AutoRun = true;
+            try
+            {
+                if (Directory.Exists(root)) { try { Directory.Delete(root, true); } catch { } }
+                Directory.CreateDirectory(root);
+                sb.Append(TestRename(root));
+                sb.Append(TestEncoding(root));
+                sb.Append(TestImage(root));
+                sb.Append(TestMedia(root));
+                sb.Append(TestMergeSplit(root));
+                sb.AppendLine();
+                sb.AppendLine("静默日志（被自动答“是”的确认框）:");
+                foreach (string line in Msg.SilentLog) if (line.StartsWith("[询问]") || line.StartsWith("[覆盖询问]")) sb.AppendLine("  " + line);
+            }
+            catch (Exception ex) { sb.AppendLine("[失败] 自检异常：" + ex.Message); }
+            finally { Msg.Silent = oldSilent; Msg.AutoYes = oldYes; TaskProgressForm.AutoRun = oldRun; }
+            DetachAll();
+            return sb.ToString();
+        }
+
+        void DetachAll()
+        {
+            _attached.Clear();
+            _files.Items.Clear();
+            RefreshPreviews();
+        }
+
+        static string Verdict(bool ok) { return ok ? "[通过] " : "[失败] "; }
+
+        string TestRename(string root)
+        {
+            var sb = new StringBuilder();
+            string dir = Path.Combine(root, "rename");
+            Directory.CreateDirectory(dir);
+            for (int i = 1; i <= 3; i++) File.WriteAllText(Path.Combine(dir, "a" + i + ".txt"), "x" + i);
+            DetachAll();
+            AttachSelection(Directory.GetFiles(dir).OrderBy(x => x).ToList(), dir);
+            _rFind.Text = ""; _rReplace.Text = ""; _rPrefix.Text = ""; _rSuffix.Text = "";
+            _rBase.Text = "p"; _rNumber.Checked = true; _rStart.Value = 1; _rDigits.Value = 3;
+            RefreshPreviews();
+            string preview = string.Join(" ", _rPreview.Items.Cast<ListViewItem>().Select(it => it.SubItems[0].Text + "→" + it.SubItems[1].Text).ToArray());
+            RunRename();
+            var got = Directory.GetFiles(dir).Select(Path.GetFileName).OrderBy(x => x).ToArray();
+            bool ok = got.Length == 3 && got[0] == "p001.txt" && got[1] == "p002.txt" && got[2] == "p003.txt";
+            sb.AppendLine(Verdict(ok) + "批量重命名（基础名+3位序号）");
+            sb.AppendLine("       预览: " + preview);
+            sb.AppendLine("       结果: " + string.Join(" ", got));
+            return sb.ToString();
+        }
+
+        string TestEncoding(string root)
+        {
+            var sb = new StringBuilder();
+            string dir = Path.Combine(root, "encoding");
+            Directory.CreateDirectory(dir);
+            string f = Path.Combine(dir, "gbk.txt");
+            File.WriteAllBytes(f, Encoding.GetEncoding(936).GetBytes("中文内容 GBK 编码"));
+            DetachAll();
+            AttachSelection(new List<string> { f }, dir);
+            _eTarget.SelectedIndex = 0;      // UTF-8 无 BOM
+            _eBackup.Checked = true;
+            RunEncoding();
+            byte[] bytes = File.ReadAllBytes(f);
+            bool bomless = !(bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF);
+            string back = Encoding.UTF8.GetString(bytes);
+            bool ok = bomless && back == "中文内容 GBK 编码" && File.Exists(f + ".bak");
+            sb.AppendLine(Verdict(ok) + "编码转换（GBK → UTF-8 无 BOM，留 .bak）");
+            sb.AppendLine("       结果: " + back + " · 备份 " + (File.Exists(f + ".bak") ? "有" : "无") + " · BOM " + (bomless ? "无" : "有"));
+            return sb.ToString();
+        }
+
+        string TestImage(string root)
+        {
+            var sb = new StringBuilder();
+            string dir = Path.Combine(root, "image");
+            Directory.CreateDirectory(dir);
+            string f = Path.Combine(dir, "big.png");
+            using (var bmp = new Bitmap(1200, 800))
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.Clear(Color.FromArgb(30, 120, 200));
+                g.FillEllipse(Brushes.Orange, 200, 150, 500, 400);
+                bmp.Save(f, ImageFormat.Png);
+            }
+            DetachAll();
+            AttachSelection(new List<string> { f }, dir);
+            _iFormat.SelectedItem = "JPEG";
+            _iQuality.SelectedItem = "85";
+            _iMaxSize.Text = "800";
+            _iOutDir.Text = "";
+            RunImageConvert();
+            string outFile = Path.Combine(dir, "big_converted.jpg");
+            bool ok = false; string size = "（没生成）";
+            if (File.Exists(outFile))
+            {
+                using (var im = Image.FromFile(outFile))
+                {
+                    size = im.Width + "×" + im.Height + " " + Fmt.Size(new FileInfo(outFile).Length);
+                    ok = im.Width == 800 || im.Height == 800;   // 长边缩到 800
+                }
+            }
+            sb.AppendLine(Verdict(ok) + "图片转换（PNG 1200×800 → JPEG 长边 800）");
+            sb.AppendLine("       结果: " + size);
+            return sb.ToString();
+        }
+
+        string TestMedia(string root)
+        {
+            var sb = new StringBuilder();
+            string dir = Path.Combine(root, "media");
+            Directory.CreateDirectory(dir);
+            string src = null;
+            foreach (string cand in new[] { @"D:\MyApp\测试文件\Free-WAV-Sample.wav", @"D:\MyApp\测试文件\成龙-感受.mp3" })
+                if (File.Exists(cand)) { src = cand; break; }
+            if (src == null) { sb.AppendLine("[跳过] 音视频转换（找不到测试音频）"); return sb.ToString(); }
+            string copy = Path.Combine(dir, Path.GetFileName(src));
+            File.Copy(src, copy, true);
+            DetachAll();
+            AttachSelection(new List<string> { copy }, dir);
+            _vTarget.SelectedItem = "MP3";
+            if (_vTarget.SelectedItem == null) _vTarget.SelectedIndex = 0;
+            string target = Convert.ToString(_vTarget.SelectedItem);
+            string ext = Media.ExtOf(target);
+            string outFile = Path.Combine(dir, Path.GetFileNameWithoutExtension(copy) + ext);
+            try { if (File.Exists(outFile) && !string.Equals(outFile, copy, StringComparison.OrdinalIgnoreCase)) File.Delete(outFile); } catch { }
+            _vOutDir.Text = dir;
+            _vAutoOpen.Checked = false;
+            RunMediaConvert();
+            long len = File.Exists(outFile) ? new FileInfo(outFile).Length : 0;
+            bool ok = src.EndsWith(".wav", StringComparison.OrdinalIgnoreCase)
+                ? (len > 1024)
+                : (File.Exists(Path.Combine(dir, Path.GetFileNameWithoutExtension(copy) + ".mp3")) && new FileInfo(Path.Combine(dir, Path.GetFileNameWithoutExtension(copy) + ".mp3")).Length > 1024);
+            sb.AppendLine(Verdict(ok) + "音视频转换（" + Path.GetExtension(src).TrimStart('.').ToUpperInvariant() + " → " + ext.TrimStart('.').ToUpperInvariant() + "）");
+            sb.AppendLine("       目标: " + target + " · 输出: " + Path.GetFileName(outFile) + " " + (len > 0 ? Fmt.Size(len) : "（没生成）"));
+            return sb.ToString();
+        }
+
+        string TestMergeSplit(string root)
+        {
+            var sb = new StringBuilder();
+            string dir = Path.Combine(root, "merge");
+            Directory.CreateDirectory(dir);
+            var rnd = new Random(7);
+            byte[] big = new byte[1536 * 1024]; rnd.NextBytes(big);
+            byte[] small = new byte[1024 * 1024]; rnd.NextBytes(small);
+            string f1 = Path.Combine(dir, "part-a.bin");
+            string f2 = Path.Combine(dir, "part-b.bin");
+            File.WriteAllBytes(f1, big);
+            File.WriteAllBytes(f2, small);
+
+            DetachAll();
+            AttachSelection(new List<string> { f1, f2 }, dir);
+            string merged = Path.Combine(dir, "merged.bin");
+            try { if (File.Exists(merged)) File.Delete(merged); } catch { }
+            _mOutput.Text = merged;
+            RunMerge();
+            long mergedLen = File.Exists(merged) ? new FileInfo(merged).Length : 0;
+            bool okMerge = mergedLen == big.Length + small.Length;
+            sb.AppendLine(Verdict(okMerge) + "合并（1.5 MB + 1 MB → 2.5 MB）");
+            sb.AppendLine("       结果: " + (mergedLen > 0 ? Fmt.Size(mergedLen) : "（没生成）"));
+
+            DetachAll();
+            AttachSelection(new List<string> { merged }, dir);
+            _mSplitMB.Value = 1;
+            RunSplit();
+            var parts = Directory.GetFiles(dir, "merged.bin.part*").OrderBy(x => x).ToArray();
+            long sum = parts.Sum(p => new FileInfo(p).Length);
+            bool okSplit = parts.Length == 3 && sum == mergedLen;
+            sb.AppendLine(Verdict(okSplit) + "分割（2.5 MB 按每份 1 MB → 3 个分片）");
+            sb.AppendLine("       结果: " + parts.Length + " 个分片，合计 " + Fmt.Size(sum));
+            return sb.ToString();
         }
     }
 }

@@ -1,0 +1,3 @@
+﻿滚轮前=0 滚轮后=48 变化=48
+滚轮生效: True
+路由轨迹: hwnd=8061880 ctrl=WheelPanel → WheelPanel delta=-120

@@ -14,7 +14,7 @@ namespace AfmEst
         TextBox _tbUrl, _tbKey, _tbSystem;
         NumericUpDown _numTemp, _numTokens, _numTimeout, _numFileKB, _numTotalKB;
         CheckBox _chkStream, _chkShowKey;
-        Button _btnTest, _btnFetch;
+        Button _btnTest, _btnFetch, _btnAutoTune;
         Label _status;
         ListView _list;
         Button _btnRefreshList, _btnPull, _btnDelete, _btnCopyName, _btnOpenDir;
@@ -24,7 +24,7 @@ namespace AfmEst
         public AiSettingsDialog(bool showModelsTab = false)
         {
             Text = "AI 配置与模型管理";
-            ClientSize = new Size(720, 640);
+            ClientSize = new Size(720, 690);
             StartPosition = FormStartPosition.CenterParent;
             MinimumSize = new Size(680, 600);
             Font = new Font("Microsoft YaHei UI", 9f);
@@ -89,7 +89,14 @@ namespace AfmEst
             _numTokens = CreateNumber(page, "最大回复 tokens", 18, ref y, 128, 32768, 0, 256, AppConfig.Ai.MaxTokens, 90);
             _numTimeout = CreateNumber(page, "超时（秒）", 18, ref y, 10, 3600, 0, 30, AppConfig.Ai.TimeoutSec, 90);
             _numFileKB = CreateNumber(page, "单文件上限 KB", 18, ref y, 20, 8192, 0, 20, AppConfig.Ai.MaxFileKB, 90);
-            _numTotalKB = CreateNumber(page, "总上下文上限 KB", 18, ref y, 100, 32768, 0, 100, AppConfig.Ai.MaxTotalKB, 90);
+            _numTotalKB = CreateNumber(page, "总上下文 KB", 18, ref y, 100, 32768, 0, 100, AppConfig.Ai.MaxTotalKB, 90);
+
+            var lblAuto = new Label { Text = "自动配置", Left = 18, Top = y + 6, Width = 100, ForeColor = Theme.P.SubtleText };
+            _btnAutoTune = new Button { Text = "按本机配置自动设置（温度 / tokens / 超时 / 上下文）", Left = 122, Top = y, Width = 360, Height = 30 };
+            _btnAutoTune.Click += delegate { AutoTune(); };
+            page.Controls.Add(lblAuto);
+            page.Controls.Add(_btnAutoTune);
+            y += 42;
 
             _chkStream = new CheckBox { Text = "流式输出（逐字显示，推荐）", Left = 104, Top = y, Width = 320, Checked = AppConfig.Ai.Stream };
             y += 30;
@@ -109,10 +116,10 @@ namespace AfmEst
 
         NumericUpDown CreateNumber(TabPage page, string label, int left, ref int y, decimal min, decimal max, int decimals, decimal step, decimal value, int width)
         {
-            var lbl = new Label { Text = label, Left = left, Top = y + 4, Width = 82 };
+            var lbl = new Label { Text = label, Left = left, Top = y + 4, Width = 100 };
             var num = new NumericUpDown
             {
-                Left = 104,
+                Left = 122,
                 Top = y,
                 Width = width,
                 Minimum = min,
@@ -171,6 +178,33 @@ namespace AfmEst
                 else Msg.Info("未找到 Ollama 模型目录：\n" + dir);
             };
             return page;
+        }
+
+        // 按本机配置（CPU / 内存 / 显卡 / 模型大小 / 是否思考型）推荐并填入参数
+        void AutoTune()
+        {
+            AiTunePlan plan;
+            _btnAutoTune.Enabled = false;
+            try { plan = AiTuner.Suggest(TempConfig()); }
+            catch (Exception ex) { _btnAutoTune.Enabled = true; Msg.Error(Msg.Friendly(ex, "读取本机配置")); return; }
+            _btnAutoTune.Enabled = true;
+
+            using (var dlg = new AutoTuneForm(plan))
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK || !dlg.Applied) return;
+            }
+
+            _numTemp.Value = Math.Max(_numTemp.Minimum, Math.Min(_numTemp.Maximum, (decimal)plan.Temperature));
+            _numTokens.Value = Math.Max(_numTokens.Minimum, Math.Min(_numTokens.Maximum, plan.MaxTokens));
+            _numTimeout.Value = Math.Max(_numTimeout.Minimum, Math.Min(_numTimeout.Maximum, plan.TimeoutSec));
+            _numFileKB.Value = Math.Max(_numFileKB.Minimum, Math.Min(_numFileKB.Maximum, plan.MaxFileKB));
+            _numTotalKB.Value = Math.Max(_numTotalKB.Minimum, Math.Min(_numTotalKB.Maximum, plan.MaxTotalKB));
+            _chkStream.Checked = plan.Stream;
+
+            _status.Text = "已按本机配置填入：温度 " + plan.Temperature.ToString("0.0")
+                         + " · tokens " + plan.MaxTokens + " · 超时 " + plan.TimeoutSec + "s（点“保存”生效）";
+            Log.Info("按本机配置自动设置: 温度 " + plan.Temperature + " tokens " + plan.MaxTokens
+                     + " 超时 " + plan.TimeoutSec + " 单文件 " + plan.MaxFileKB + "KB 总 " + plan.MaxTotalKB + "KB");
         }
 
         void LoadConfig()
@@ -379,7 +413,7 @@ namespace AfmEst
         void PullModel()
         {
             if (ProviderKey() != "ollama" && Msg.YesNo("“拉取模型”仅支持 Ollama 服务。\n是否仍按 Ollama 方式尝试？") == false) return;
-            string name = Dialogs.Input(this, "拉取模型", "输入 Ollama 模型名称（例如 qwen2.5:7b、llama3.1:8b）：", "qwen2.5:7b");
+            string name = Dialogs.Input(this, "拉取模型", "输入 Ollama 模型名称（照 ollama.com 上的写法，含标签，如 name:size）：", "");
             if (string.IsNullOrWhiteSpace(name)) return;
             var cfg = TempConfig();
             var form = new TaskProgressForm("拉取模型 " + name);

@@ -1,0 +1,9 @@
+﻿导航树展开自检  2026-12-06 13:22:15
+目标路径: C:\Users\Administrator\AppData
+盘符节点: Win10ProW X64 (C:)
+初始状态: 占位=是 · 子节点=1 · 已展开=否
+点一次“+”后: 已展开=是 · 子节点=13 · 用时 454 ms
+结论（一次点击是否打开）: 是（一次点击就打开了）
+再点一次后: 已展开=否（应为否）
+逐级展开: Users：展开=是 子节点=2 77ms | Administrator：展开=是 子节点=54 78ms | AppData：树里没有（隐藏/无权限）
+最终选中项: Administrator  (C:\Users\Administrator)

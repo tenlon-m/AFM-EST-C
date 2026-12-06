@@ -61,6 +61,8 @@ namespace AfmEst
         Panel _addrPanel;
         ComboBox _cbDrive;
         ComboBox _cbPath;
+        BreadCrumb _crumb;
+        Button _btnEditPath;
         ToolStrip _nav;
         ToolStripButton _btnBack, _btnForward, _btnUp;
         ToolStripDropDownButton _btnView, _btnGroup;
@@ -142,8 +144,9 @@ namespace AfmEst
 
             _cbDrive = new ComboBox();
             _cbDrive.DropDownStyle = ComboBoxStyle.DropDownList;
-            _cbDrive.Width = 132;
+            _cbDrive.Width = 100;
             _cbDrive.Dock = DockStyle.Left;
+            _cbDrive.Visible = false;      // 盘符已并入面包屑根段（点 D: ▾ 就是全部盘符），这里不再占地方
             _cbDrive.DropDown += delegate { FillDrives(); };
             _cbDrive.Enter += delegate { Activate(); };
             _cbDrive.SelectedIndexChanged += OnDriveSelected;
@@ -162,8 +165,47 @@ namespace AfmEst
             {
                 if (_cbPath.SelectionLength == 0) _cbPath.SelectAll();
             };
+            // 点到别处（或按 Tab 走开）就退回面包屑，除非下拉列表正开着
+            _cbPath.Leave += delegate
+            {
+                if (!IsHandleCreated) return;
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        if (_cbPath.Visible && !_cbPath.Focused && !_cbPath.DroppedDown) ShowPathEditor(false);
+                    }));
+                }
+                catch { }
+            };
 
             _addrPanel.Controls.Add(_cbPath);
+
+            // 面包屑：点段名直接跳过去，点段名右边的小箭头列出该段的子文件夹
+            _crumb = new BreadCrumb { Dock = DockStyle.Fill };
+            _crumb.NavigateRequested += delegate (string p)
+            {
+                try { Navigate(p); } catch (Exception ex) { Log.Warn("面包屑跳转失败: " + ex.Message); }
+                if (List != null) List.Focus();
+            };
+
+            _btnEditPath = new Button
+            {
+                Text = "编辑",
+                Dock = DockStyle.Right,
+                Width = 40,
+                FlatStyle = FlatStyle.Flat,
+                Font = new Font("Microsoft YaHei UI", 9f),
+                TabStop = false
+            };
+            _btnEditPath.FlatAppearance.BorderSize = 0;
+            _btnEditPath.Click += delegate { ShowPathEditor(true); };
+            var editTip = new ToolTip();
+            editTip.SetToolTip(_btnEditPath, "直接输入路径（Ctrl+L）");
+
+            _cbPath.Visible = false;
+            _addrPanel.Controls.Add(_crumb);
+            _addrPanel.Controls.Add(_btnEditPath);
             _addrPanel.Controls.Add(_cbDrive);
 
             List = new FileListView();
@@ -286,6 +328,13 @@ namespace AfmEst
             _cbDrive.ForeColor = Theme.P.Text;
             _cbPath.BackColor = Theme.P.Surface;
             _cbPath.ForeColor = Theme.P.Text;
+            if (_crumb != null) _crumb.RefreshTheme();
+            if (_btnEditPath != null)
+            {
+                _btnEditPath.BackColor = Theme.P.SurfaceAlt;
+                _btnEditPath.ForeColor = Theme.P.Text;
+                _btnEditPath.FlatAppearance.MouseOverBackColor = Theme.P.Surface;
+            }
             List.BackColor = Theme.P.Surface;
             List.ForeColor = Theme.P.Text;
         }
@@ -487,6 +536,11 @@ namespace AfmEst
             _suppressNavigate = true;
             _cbPath.Text = display;
             _suppressNavigate = false;
+            if (_crumb != null)
+            {
+                _crumb.SetPath(_path);
+                if (_cbPath.Visible) ShowPathEditor(false);
+            }
             SyncDriveCombo();
         }
 
@@ -570,11 +624,13 @@ namespace AfmEst
                 string text = _cbPath.Text;
                 if (string.IsNullOrWhiteSpace(text)) return;
                 Navigate(text);
+                ShowPathEditor(false);
                 List.Focus();
             }
             else if (e.KeyCode == Keys.Escape)
             {
-                _cbPath.Text = _path == ComputerPath ? "此电脑" : _path;
+                e.SuppressKeyPress = true;
+                ShowPathEditor(false);
                 List.Focus();
             }
         }
@@ -1452,8 +1508,103 @@ namespace AfmEst
         // 地址栏：选中全部并聚焦，可直接输入路径（带系统级自动补全）
         public void FocusAddress()
         {
-            _cbPath.Focus();
-            _cbPath.SelectAll();
+            ShowPathEditor(true);
+        }
+
+        // 自检用：切到「直接输入路径」编辑态并自截图，再切回来确认面包屑能复原
+        public void CrumbEditDemo(string shotPrefix)
+        {
+            if (_cbPath == null || _crumb == null) return;
+            var form = FindForm();
+            ShowPathEditor(true);
+            var timer = new System.Windows.Forms.Timer { Interval = 700 };
+            timer.Tick += delegate
+            {
+                timer.Stop();
+                timer.Dispose();
+                ShotRow(form, shotPrefix + "_on.png");
+                ShowPathEditor(false);
+                var t2 = new System.Windows.Forms.Timer { Interval = 500 };
+                t2.Tick += delegate
+                {
+                    t2.Stop();
+                    t2.Dispose();
+                    ShotRow(form, shotPrefix + "_off.png");
+                };
+                t2.Start();
+            };
+            timer.Start();
+        }
+
+        void ShotRow(Form form, string file)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(file) || form == null) return;
+                int w = Math.Min(760, form.Width);
+                using (var bmp = new Bitmap(w, 120))
+                {
+                    using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(form.Left, form.Top + 90, 0, 0, bmp.Size);
+                    bmp.Save(file, System.Drawing.Imaging.ImageFormat.Png);
+                }
+            }
+            catch (Exception ex) { Log.Warn("地址行截图失败: " + ex.Message); }
+        }
+
+        // 自检用：把某一级的下拉菜单直接弹出来，并自己截一张图（--crumbmenu 截图用）
+        public void CrumbMenuDemo(string path, string shotPath)
+        {
+            if (_crumb == null) return;
+            ShowPathEditor(false);
+            var form = FindForm();
+            if (form != null) Cursor.Position = new Point(form.Right - 30, form.Top + 6);   // 别让鼠标停在菜单上
+            var menu = _crumb.BuildMenu(path);
+            if (menu.Items.Count == 0) { menu.Dispose(); return; }
+            menu.Show(_crumb, new Point(2, _crumb.Height));
+            var timer = new System.Windows.Forms.Timer { Interval = 900 };
+            timer.Tick += delegate
+            {
+                timer.Stop();
+                timer.Dispose();
+                try
+                {
+                    if (!string.IsNullOrEmpty(shotPath) && form != null)
+                    {
+                        int w = Math.Min(900, form.Width);
+                        int h = Math.Min(620, form.Height - 90);
+                        using (var bmp = new Bitmap(w, h))
+                        {
+                            using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(form.Left, form.Top + 90, 0, 0, bmp.Size);
+                            bmp.Save(shotPath, System.Drawing.Imaging.ImageFormat.Png);
+                        }
+                    }
+                }
+                catch (Exception ex) { Log.Warn("面包屑截图失败: " + ex.Message); }
+                menu.Close();
+                menu.Dispose();
+            };
+            timer.Start();
+        }
+
+        // 在「面包屑」和「输入框」之间切换
+        public void ShowPathEditor(bool on)
+        {
+            if (_cbPath == null || _crumb == null) return;
+            if (on)
+            {
+                _cbPath.Text = _path == ComputerPath ? "此电脑"
+                    : (ShellNamespace.IsShellPath(_path) ? ShellNamespace.TitleOf(_path) : _path);
+                _crumb.Visible = false;
+                _cbPath.Visible = true;
+                _cbPath.BringToFront();
+                _cbPath.Focus();
+                _cbPath.SelectAll();
+            }
+            else
+            {
+                _cbPath.Visible = false;
+                _crumb.Visible = true;
+            }
         }
 
         // Ctrl + 滚轮切换视图（资源管理器同款）

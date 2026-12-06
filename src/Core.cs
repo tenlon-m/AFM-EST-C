@@ -983,6 +983,8 @@ namespace AfmEst
     {
         // 自检/自动化时置 true：不弹窗，把要说的话记到 SilentLog，便于断言“有没有给出说明”
         public static bool Silent;
+        // 自检时连带把“是/否”“覆盖询问”自动答成“是”，才能把整条流程跑完
+        public static bool AutoYes;
         public static readonly List<string> SilentLog = new List<string>();
         static void Note(string kind, string text)
         {
@@ -1011,13 +1013,13 @@ namespace AfmEst
         }
         public static bool YesNo(string text)
         {
-            if (Silent) { Note("询问", text); return false; }
+            if (Silent) { Note("询问", text); return AutoYes; }
             return MessageBox.Show(text, "AFM-EST", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes;
         }
         // 覆盖询问：是=覆盖，否=跳过，取消=不做
         public static DialogResult AskOverwrite(string text)
         {
-            if (Silent) { Note("覆盖询问", text); return DialogResult.Cancel; }
+            if (Silent) { Note("覆盖询问", text); return AutoYes ? DialogResult.Yes : DialogResult.Cancel; }
             return MessageBox.Show(text, "AFM-EST", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
         }
 

@@ -1,8 +1,15 @@
-﻿[左窗格] 目标: D:\MyApp\AFM-EST文件管理器\src
-  窗格当前路径: D:\MyApp\AFM-EST文件管理器\src
-  导航选中: src  →  D:\MyApp\AFM-EST文件管理器\src
-  精确命中: 是
-[右窗格] 目标: D:\MyApp\AFM-EST文件管理器\AFM-EST-data\demo
-  窗格当前路径: D:\MyApp\AFM-EST文件管理器\AFM-EST-data\demo
-  导航选中: demo  →  D:\MyApp\AFM-EST文件管理器\AFM-EST-data\demo
-  精确命中: 是
+﻿[左窗格] 目标: D:\Music
+  窗格当前路径: D:\Music
+  导航选中: Music  →  D:\Music
+  精确命中: 是（等待 63 ms）
+  节点纵向位置: 432~456 · 可视高 786 · 中线 444 / 视口中线 393（在可视区内，未强行滚动）
+[右窗格] 目标: D:\MyApp\wjssdb-qt6
+  窗格当前路径: D:\MyApp\wjssdb-qt6
+  导航选中: wjssdb-qt6  →  D:\MyApp\wjssdb-qt6
+  精确命中: 是（等待 61 ms）
+  节点纵向位置: 432~456 · 可视高 786 · 中线 444 / 视口中线 393（在可视区内，未强行滚动）
+[切回左窗格] 目标: D:\Music
+  窗格当前路径: D:\Music
+  导航选中: Music  →  D:\Music
+  精确命中: 是（等待 63 ms）
+  节点纵向位置: 384~408 · 可视高 786 · 中线 396 / 视口中线 393（已居中）

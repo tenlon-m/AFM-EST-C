@@ -19,6 +19,98 @@ namespace AfmEst
         string _path;
         Image _image;
         bool _zoomFit = true;
+        Panel _imgView;                 // 图片预览视口（装绘制区 + 两个滚动条）
+        Panel _imgCanvas;               // 实际绘制图片的面板
+        VScrollBar _imgV;
+        HScrollBar _imgH;
+        public VideoPreview CurrentMedia;    // 当前内嵌播放器（自检用，没有则为 null）
+
+        // 自检用：模拟一次滚轮，确认鼠标停在预览上能滚动图片（--imgwheel）
+        public string ImageWheelProbe()
+        {
+            if (_imgCanvas == null || _image == null) return "（没有正在预览的图片）";
+            var sb = new System.Text.StringBuilder();
+            var form = FindForm();
+            try
+            {
+                if (form != null) { form.TopMost = true; form.Location = new Point(120, 60); Application.DoEvents(); }
+                _zoomFit = false;
+                ApplyImageMode();
+                Application.DoEvents();
+                int before = _imgV.Value;
+                Point screen = _imgCanvas.PointToScreen(new Point(_imgCanvas.Width / 2, _imgCanvas.Height / 2));
+                IntPtr lp = (IntPtr)((screen.Y << 16) | (screen.X & 0xFFFF));
+                IntPtr wp = (IntPtr)((-120 & 0xFFFF) << 16);        // 向下滚一格
+                PostMessage(_imgCanvas.Handle, 0x020A, wp, lp);
+                Application.DoEvents();
+                System.Threading.Thread.Sleep(120);
+                Application.DoEvents();
+                int after = _imgV.Value;
+                sb.AppendLine("滚轮前=" + before + " 滚轮后=" + after + " 变化=" + (after - before));
+                sb.AppendLine("滚轮生效: " + (after > before));
+                sb.AppendLine("路由轨迹: " + WheelTrace);
+                try
+                {
+                    var b = new Bitmap(_imgView.Width, _imgView.Height);
+                    _imgView.DrawToBitmap(b, new Rectangle(0, 0, b.Width, b.Height));
+                    b.Save(System.IO.Path.Combine(AppPaths.DataDir, "imgwheel.png"), System.Drawing.Imaging.ImageFormat.Png);
+                    b.Dispose();
+                }
+                catch { }
+            }
+            catch (Exception ex) { sb.AppendLine("出错: " + ex.Message); }
+            try { System.IO.File.WriteAllText(System.IO.Path.Combine(AppPaths.DataDir, "imgwheel.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            return sb.ToString();
+        }
+
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+
+        // 自检用：把当前图片切到「原始大小」，报告滚动相关尺寸（--imgzoom）
+        public string ImageZoomProbe()
+        {
+            if (_imgCanvas == null || _image == null) return "（没有正在预览的图片）";
+            _zoomFit = false;
+            ApplyImageMode();
+            Application.DoEvents();
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("图片: " + _image.Width + " × " + _image.Height + " px");
+            sb.AppendLine("视口: " + _imgView.ClientSize.Width + " × " + _imgView.ClientSize.Height);
+            sb.AppendLine("绘制区: " + _imgCanvas.ClientSize.Width + " × " + _imgCanvas.ClientSize.Height);
+            sb.AppendLine("横滚动条 可见=" + _imgH.Visible + " 范围=" + _imgH.Minimum + ".." + _imgH.Maximum + " 值=" + _imgH.Value + " 可视宽=" + _imgH.LargeChange);
+            sb.AppendLine("竖滚动条 可见=" + _imgV.Visible + " 范围=" + _imgV.Minimum + ".." + _imgV.Maximum + " 值=" + _imgV.Value + " 可视高=" + _imgV.LargeChange);
+            // 滚到最右下，确认能滚到底、绘制偏移生效
+            _imgH.Value = Math.Max(_imgH.Minimum, _imgH.Maximum - _imgH.LargeChange + 1);
+            _imgV.Value = Math.Max(_imgV.Minimum, _imgV.Maximum - _imgV.LargeChange + 1);
+            Application.DoEvents();
+            sb.AppendLine("滚到右下后: 横=" + _imgH.Value + " 竖=" + _imgV.Value);
+            sb.AppendLine("横条能否滚到底: " + (_imgH.Maximum - _imgH.LargeChange + 1 == _imgH.Value));
+            File.WriteAllText(System.IO.Path.Combine(AppPaths.DataDir, "imgzoom.txt"), sb.ToString(), System.Text.Encoding.UTF8);
+            string shot = System.IO.Path.Combine(AppPaths.DataDir, "imgzoom.png");
+            try
+            {
+                var b = new Bitmap(_imgView.Width, _imgView.Height);
+                _imgView.DrawToBitmap(b, new Rectangle(0, 0, b.Width, b.Height));
+                b.Save(shot, System.Drawing.Imaging.ImageFormat.Png);
+                b.Dispose();
+            }
+            catch (Exception ex) { Log.Warn("图片缩放截图失败: " + ex.Message); }
+
+            // 再切回「适应窗口」：两条滚动条都应消失、图片居中
+            _zoomFit = true;
+            ApplyImageMode();
+            Application.DoEvents();
+            sb.AppendLine("切回适应窗口: 横可见=" + _imgH.Visible + " 竖可见=" + _imgV.Visible + " 绘制区=" + _imgCanvas.Width + "×" + _imgCanvas.Height);
+            try
+            {
+                var b2 = new Bitmap(_imgView.Width, _imgView.Height);
+                _imgView.DrawToBitmap(b2, new Rectangle(0, 0, b2.Width, b2.Height));
+                b2.Save(System.IO.Path.Combine(AppPaths.DataDir, "imgzoom_fit.png"), System.Drawing.Imaging.ImageFormat.Png);
+                b2.Dispose();
+            }
+            catch { }
+            return sb.ToString();
+        }
 
         public PreviewPanel()
         {
@@ -77,6 +169,11 @@ namespace AfmEst
 
         void ClearHost()
         {
+            CurrentMedia = null;
+            _imgView = null;
+            _imgCanvas = null;
+            _imgV = null;
+            _imgH = null;
             _host.SuspendLayout();
             foreach (Control c in _host.Controls) c.Dispose();
             _host.Controls.Clear();
@@ -171,7 +268,8 @@ namespace AfmEst
         static bool IsMedia(string ext)
         {
             return ext == ".mp3" || ext == ".wav" || ext == ".flac" || ext == ".aac" || ext == ".m4a" || ext == ".ogg" ||
-                   ext == ".mp4" || ext == ".mkv" || ext == ".avi" || ext == ".mov" || ext == ".wmv" || ext == ".webm" || ext == ".flv";
+                   ext == ".wma" || ext == ".aiff" || ext == ".opus" || ext == ".ac3" || ext == ".eac3" || ext == ".dts" ||
+                   ext == ".ape" || ext == ".mka" || ext == ".wv" || ext == ".amr" || ext == ".m4b" || VideoPreview.IsVideoExt(ext);
         }
 
         static bool IsLikelyText(string path)
@@ -335,10 +433,12 @@ namespace AfmEst
                 return;
             }
             // 自己画，而不是让 PictureBox 直接持有 Image：绘图异常能兜住，不会弹“GDI+ 中发生一般性错误”
-            var canvas = new Panel();
-            canvas.Dock = DockStyle.Fill;
-            canvas.AutoScroll = true;
-            canvas.BackColor = Theme.P.Dark ? Color.FromArgb(30, 30, 30) : Color.FromArgb(250, 250, 250);
+            Color bg = Theme.P.Dark ? Color.FromArgb(30, 30, 30) : Color.FromArgb(250, 250, 250);
+            var view = new Panel { Dock = DockStyle.Fill, BackColor = bg };
+            var canvas = new WheelPanel { BackColor = bg };
+            var vbar = new VScrollBar { Visible = false, SmallChange = 48 };
+            var hbar = new HScrollBar { Visible = false, SmallChange = 48 };
+
             canvas.Paint += delegate (object s, PaintEventArgs e)
             {
                 try
@@ -352,7 +452,10 @@ namespace AfmEst
                     }
                     else
                     {
-                        r = new Rectangle(0, 0, img.Width, img.Height);
+                        int ox = -hbar.Value, oy = -vbar.Value;
+                        if (img.Width < canvas.ClientSize.Width) ox = (canvas.ClientSize.Width - img.Width) / 2;     // 比容器小就居中
+                        if (img.Height < canvas.ClientSize.Height) oy = (canvas.ClientSize.Height - img.Height) / 2;
+                        r = new Rectangle(ox, oy, img.Width, img.Height);
                     }
                     if (r.Width <= 0 || r.Height <= 0) return;
                     e.Graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
@@ -372,7 +475,34 @@ namespace AfmEst
                 }
             };
             canvas.DoubleClick += delegate { Shell.Open(path); };
-            _host.Controls.Add(canvas);
+            vbar.Scroll += delegate { canvas.Invalidate(); };
+            hbar.Scroll += delegate { canvas.Invalidate(); };
+            canvas.WheelScrolled += delegate (int lines, bool shift)
+            {
+                if (_zoomFit) return;
+                if (shift)
+                {
+                    if (!hbar.Visible) return;
+                    int nv = hbar.Value + lines * vbar.SmallChange / 3;
+                    hbar.Value = Math.Max(hbar.Minimum, Math.Min(hbar.Maximum - hbar.LargeChange + 1, nv));
+                }
+                else
+                {
+                    if (!vbar.Visible) return;
+                    int nv = vbar.Value + lines * vbar.SmallChange / 3;
+                    vbar.Value = Math.Max(vbar.Minimum, Math.Min(vbar.Maximum - vbar.LargeChange + 1, nv));
+                }
+                canvas.Invalidate();
+            };
+            canvas.Resize += delegate { canvas.Invalidate(); };
+
+            // 三个子控件的位置全部自己算：不依赖 Dock 的 z-order，横竖滚动条一定各就各位
+            view.Controls.Add(canvas);
+            view.Controls.Add(vbar);
+            view.Controls.Add(hbar);
+            view.Resize += delegate { LayoutImageScroll(false); canvas.Invalidate(); };
+
+            _host.Controls.Add(view);
             var info = new Label
             {
                 Dock = DockStyle.Bottom,
@@ -382,7 +512,10 @@ namespace AfmEst
             };
             _host.Controls.Add(info);
             info.BringToFront();
-            _host.Tag = canvas;
+            _imgView = view;
+            _imgCanvas = canvas;
+            _imgV = vbar;
+            _imgH = hbar;
             ApplyImageMode();
         }
 
@@ -395,20 +528,188 @@ namespace AfmEst
             return new Rectangle((box.Width - w) / 2, (box.Height - h) / 2, w, h);
         }
 
+        // 图片在「原始大小」下的滚动条：横竖都按内容实际尺寸决定，缺一不可
+        void LayoutImageScroll(bool resetPosition)
+        {
+            if (_imgView == null || _imgCanvas == null || _imgV == null || _imgH == null || _image == null) return;
+            int vw = _imgView.ClientSize.Width, vh = _imgView.ClientSize.Height;
+            int iw = _image.Width, ih = _image.Height;
+            int sbV = SystemInformation.VerticalScrollBarWidth;
+            int sbH = SystemInformation.HorizontalScrollBarHeight;
+
+            bool needV = false, needH = false;
+            if (!_zoomFit && vw > 40 && vh > 40)
+            {
+                needV = ih > vh;
+                needH = iw > vw - (needV ? sbV : 0);
+                if (!needV && needH && ih > vh - sbH) needV = true;   // 横条吃掉高度后可能又需要竖条
+                if (!needH && needV && iw > vw - sbV) needH = true;
+            }
+
+            int bw = needV ? sbV : 0, bh = needH ? sbH : 0;
+            int cw = Math.Max(1, vw - bw), ch = Math.Max(1, vh - bh);
+
+            _imgCanvas.Bounds = new Rectangle(0, 0, cw, ch);
+            _imgV.Bounds = new Rectangle(vw - bw, 0, bw, ch);
+            _imgH.Bounds = new Rectangle(0, vh - bh, cw, bh);
+            _imgV.Visible = needV;
+            _imgH.Visible = needH;
+
+            _imgV.Minimum = 0;
+            _imgV.Maximum = Math.Max(0, ih - 1);
+            _imgV.LargeChange = ch;
+            _imgH.Minimum = 0;
+            _imgH.Maximum = Math.Max(0, iw - 1);
+            _imgH.LargeChange = cw;
+
+            if (resetPosition || _zoomFit) { _imgV.Value = 0; _imgH.Value = 0; }
+            else
+            {
+                _imgV.Value = Clamp(_imgV.Value, _imgV);
+                _imgH.Value = Clamp(_imgH.Value, _imgH);
+            }
+
+            // 滚动条要盖在绘制区上面，否则会被图片盖住看不见
+            if (needV) _imgV.BringToFront();
+            if (needH) _imgH.BringToFront();
+        }
+
+        // ScrollBar 的 Value 上限是 Maximum - LargeChange + 1（WinForms 的约定）
+        static int Clamp(int v, ScrollBar bar)
+        {
+            int max = Math.Max(bar.Minimum, bar.Maximum - bar.LargeChange + 1);
+            if (v < bar.Minimum) return bar.Minimum;
+            if (v > max) return max;
+            return v;
+        }
+
         void ApplyImageMode()
         {
-            var canvas = _host.Tag as Panel;
-            if (canvas == null || _image == null) return;
+            if (_imgCanvas == null || _image == null) return;
             try
             {
-                canvas.AutoScrollMinSize = _zoomFit ? Size.Empty : new Size(_image.Width, _image.Height);
-                canvas.Invalidate();
+                LayoutImageScroll(true);
+                _imgCanvas.Invalidate();
             }
             catch (Exception ex) { Log.Warn("切换图片缩放失败: " + ex.Message); }
         }
 
+        // 能被滚轮找到的面板（Panel 默认不可获得焦点，滚轮会丢给别的控件）
+        class WheelPanel : Panel
+        {
+            public event Action<int, bool> WheelScrolled;
+            public WheelPanel()
+            {
+                SetStyle(ControlStyles.Selectable, true);
+                TabStop = false;
+                DoubleBuffered = true;
+            }
+            public void ScrollByLines(int lines, bool shift)
+            {
+                if (WheelScrolled != null) WheelScrolled(lines, shift);   // lines > 0 表示往下滚
+            }
+            protected override void OnMouseWheel(MouseEventArgs e)
+            {
+                base.OnMouseWheel(e);
+                ScrollByLines(-SystemInformation.MouseWheelScrollLines * e.Delta / 120, (ModifierKeys & Keys.Shift) == Keys.Shift);
+            }
+        }
+
+        // 滚轮统一路由：鼠标停在图片预览上就滚图片，不去打扰刚点过的文件列表（也不抢焦点）
+        public static void InstallWheelRouter()
+        {
+            Application.AddMessageFilter(new WheelRouter());
+        }
+
+        class WheelRouter : IMessageFilter
+        {
+            [System.Runtime.InteropServices.DllImport("user32.dll")]
+            static extern IntPtr WindowFromPoint(POINT p);
+            [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+            struct POINT { public int X; public int Y; }
+
+            public bool PreFilterMessage(ref Message m)
+            {
+                const int WM_MOUSEWHEEL = 0x020A;
+                if (m.Msg != WM_MOUSEWHEEL) return false;
+                try
+                {
+                    long lp = m.LParam.ToInt64();
+                    var p = new POINT { X = (short)(lp & 0xFFFF), Y = (short)((lp >> 16) & 0xFFFF) };
+                    IntPtr h = WindowFromPoint(p);
+                    if (h == IntPtr.Zero) { WheelTrace = "WindowFromPoint=0"; return false; }
+                    Control c = Control.FromChildHandle(h) ?? Control.FromHandle(h);
+                    WheelTrace = "hwnd=" + h + " ctrl=" + (c == null ? "null" : c.GetType().Name);
+                    while (c != null && !(c is WheelPanel)) c = c.Parent;
+                    var wp = c as WheelPanel;
+                    if (wp == null) return false;
+                    int delta = (short)((m.WParam.ToInt64() >> 16) & 0xFFFF);
+                    bool shift = (ModifierKeys & Keys.Shift) == Keys.Shift;
+                    WheelTrace += " → WheelPanel delta=" + delta;
+                    wp.ScrollByLines(-SystemInformation.MouseWheelScrollLines * delta / 120, shift);
+                    return true;
+                }
+                catch (Exception ex) { WheelTrace = "异常 " + ex.Message; return false; }
+            }
+        }
+
+        public static string WheelTrace = "";
+
+        // 当前文件播完后，接着播同目录的下一个音视频（按文件名自然排序）
+        void PlayNextInFolder(string current)
+        {
+            try
+            {
+                string dir = Path.GetDirectoryName(current);
+                if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return;
+                var list = new List<string>();
+                foreach (string f in Directory.GetFiles(dir))
+                    if (IsMedia(Path.GetExtension(f).ToLowerInvariant())) list.Add(f);
+                list.Sort(NaturalComparer.Instance);
+                int idx = list.FindIndex(delegate (string s) { return string.Equals(s, current, StringComparison.OrdinalIgnoreCase); });
+                if (idx < 0 || idx + 1 >= list.Count)
+                {
+                    Log.Info("连续播放：已是本文件夹最后一个，停在这里");
+                    return;
+                }
+                string next = list[idx + 1];
+                Log.Info("连续播放：接着播 " + Path.GetFileName(next));
+                ShowPath(next);
+                var p = CurrentMedia;
+                if (p != null)
+                    BeginInvoke(new Action(delegate
+                    {
+                        try { if (p != null && CurrentMedia == p) p.StartPlayback(); }
+                        catch (Exception ex) { Log.Warn("连续播放启动失败: " + ex.Message); }
+                    }));
+            }
+            catch (Exception ex) { Log.Warn("连续播放失败: " + ex.Message); }
+        }
+
         void ShowMedia(string path, string ext)
         {
+            // 音视频直接在面板里播（WPF MediaPlayer + 系统自带解码器），不再只是丢给外部播放器
+            bool isVideo = VideoPreview.IsVideoExt(ext);
+            CurrentMedia = null;
+            if (VideoPreviewAvailable())
+            {
+                try
+                {
+                    var player = new VideoPreview(path, isVideo);
+                    player.Dock = DockStyle.Fill;     // 不设就会停在上次的小尺寸，画面缩成一小块
+                    CurrentMedia = player;
+                    string cur = path;
+                    player.Ended += delegate
+                    {
+                        // 播完自动接同文件夹的下一个音视频（按名称自然排序），保持连续播放
+                        try { BeginInvoke(new Action(delegate { PlayNextInFolder(cur); })); } catch { }
+                    };
+                    _host.Controls.Add(player);
+                    return;
+                }
+                catch (Exception ex) { Log.Warn("内置播放器创建失败，退回信息页: " + ex.Message); }
+            }
+
             var panel = new Panel { Dock = DockStyle.Fill, Padding = new Padding(16) };
             var stack = new FlowLayoutPanel { Dock = DockStyle.Top, FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false };
             var fi = new FileInfo(path);
@@ -421,6 +722,27 @@ namespace AfmEst
             stack.Controls.Add(btn);
             panel.Controls.Add(stack);
             _host.Controls.Add(panel);
+        }
+
+        // 先试一下 WPF 播放器能不能建起来（个别精简版系统缺 WPF 组件），失败就不硬撑，直接给信息页
+        static bool? _videoOk;
+        static bool VideoPreviewAvailable()
+        {
+            if (_videoOk.HasValue) return _videoOk.Value;
+            try
+            {
+                using (var probe = new System.Windows.Forms.Integration.ElementHost())
+                {
+                    probe.Child = new System.Windows.Controls.MediaElement();
+                }
+                _videoOk = true;
+            }
+            catch (Exception ex)
+            {
+                Log.Warn("WPF 播放器不可用，音视频改为信息页: " + ex.Message);
+                _videoOk = false;
+            }
+            return _videoOk.Value;
         }
 
         void ShowArchive7z(string path)
