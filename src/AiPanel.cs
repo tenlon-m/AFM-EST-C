@@ -862,7 +862,7 @@ namespace AfmEst
             if (!string.IsNullOrEmpty(cmd.Note))
                 Append(cmd.Note + "\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 9f), true);
             if (cmd.Kind == "bad") return true;
-            if (cmd.Files.Count == 0)
+            if (cmd.Kind != "search" && cmd.Files.Count == 0)
             {
                 Append("没找到匹配的文件，已停下（没有改动任何文件）。\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 9f), true);
                 return true;

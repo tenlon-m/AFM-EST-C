@@ -23,6 +23,8 @@ namespace AfmEst
         public string Note;          // 解析时的小提醒
         public bool DirFromPrompt;   // 路径是否来自用户原话
         public List<string> Files = new List<string>();
+        public List<string> Roots = new List<string>();   // 搜索用：要扫的根目录
+        public string Keyword;                            // 搜索用：文件名关键字
 
         static readonly string[] AudioTargets = { "MP3", "M4A", "AAC", "WAV", "FLAC", "OGG" };
         static readonly string[] VideoTargets = { "MP4", "MKV", "MOV", "AVI", "WEBM", "FLV" };
@@ -42,19 +44,22 @@ namespace AfmEst
             if (text.Length < 4) return null;
             string low = text.ToLowerInvariant();
 
-            string wZip, wHash, wConv;
+            string wZip, wHash, wConv, wFind;
             int kZip = IndexOfAny(low, new[] { "压缩", "打包" }, out wZip);
             int kHash = IndexOfAny(low, new[] { "md5", "sha256", "哈希", "校验值", "校验和" }, out wHash);
             int kConv = IndexOfAny(low, new[] { "转换", "转成", "转为", "转码", "导出为", "换个格式", "换成", "变成" }, out wConv);
+            int kFind = IndexOfAny(low, new[] { "搜索", "搜一下", "搜出", "查找", "找一下", "找出", "列出", "找找" }, out wFind);
 
-            // 三个动作里取最靠前的那个；都没有就不是指令
+            // 几个动作里取最靠前的那个；都没有就不是指令
             string kind = null; int kw = -1;
             if (kConv >= 0 && (kw < 0 || kConv < kw)) { kw = kConv; kind = "convert"; }
             if (kHash >= 0 && (kw < 0 || kHash < kw)) { kw = kHash; kind = "hash"; }
             if (kZip >= 0 && (kw < 0 || kZip < kw)) { kw = kZip; kind = "zip"; }
+            if (kFind >= 0 && (kw < 0 || kFind < kw)) { kw = kFind; kind = "search"; }
             if (kind == null) return null;
 
             var cmd = new AiCommand();
+            if (kind == "search") return ParseSearch(text, low, cmd, currentDir);
             string path = null;
             int at;
             string cand = ExtractPath(text, out at);
@@ -139,6 +144,98 @@ namespace AfmEst
             else Collect(cmd, null);
             cmd.Kind = kind;
             return cmd;
+        }
+
+        static AiCommand ParseSearch(string text, string low, AiCommand cmd, string currentDir)
+        {
+            cmd.Kind = "search";
+            cmd.Recursive = true;
+
+            bool all = low.Contains("本机") || low.Contains("全盘") || low.Contains("所有盘") || low.Contains("所有硬盘")
+                    || low.Contains("整个电脑") || low.Contains("电脑上") || low.Contains("全部磁盘") || low.Contains("每个盘")
+                    || low.Contains("所有磁盘");
+            string path = null; int at;
+            string cand = ExtractPath(text, out at);
+            if (!string.IsNullOrEmpty(cand)) { path = TrimPath(cand); cmd.DirFromPrompt = true; }
+            if (path == null && (low.Contains("当前") || low.Contains("此文件夹") || low.Contains("这个文件夹") || low.Contains("当前目录") || low.Contains("这里")))
+            { path = currentDir; cmd.DirFromPrompt = true; }
+
+            if (path != null && (Directory.Exists(path) || File.Exists(path)))
+            {
+                string d = Directory.Exists(path) ? path : Path.GetDirectoryName(path);
+                cmd.Dir = d;
+                cmd.Roots.Add(d);
+            }
+            else if (all)
+            {
+                foreach (DriveInfo di in DriveInfo.GetDrives())
+                {
+                    try
+                    {
+                        if (di.IsReady && (di.DriveType == DriveType.Fixed || di.DriveType == DriveType.Removable))
+                            cmd.Roots.Add(di.RootDirectory.FullName);
+                    }
+                    catch { }
+                }
+                cmd.Dir = "本机所有磁盘";
+                if (cmd.Roots.Count == 0) { cmd.Kind = "bad"; cmd.Note = "没找到可搜索的磁盘。"; return cmd; }
+            }
+            else
+            {
+                if (string.IsNullOrEmpty(currentDir)) { cmd.Kind = "bad"; cmd.Note = "没说搜哪儿，也没法确定当前目录。"; return cmd; }
+                cmd.Dir = currentDir;
+                cmd.Roots.Add(currentDir);
+                cmd.Note = "没指定范围，按当前窗格目录搜（含子文件夹）。";
+            }
+
+            // 要找什么：*.ext → 裸扩展名 → 引号里的名字
+            string ext = null;
+            int star = low.IndexOf("*.", StringComparison.Ordinal);
+            if (star >= 0)
+            {
+                int j = star + 2;
+                var sb = new System.Text.StringBuilder();
+                while (j < low.Length && IsAsciiWord(low[j])) { sb.Append(low[j]); j++; }
+                if (sb.Length > 0) ext = "." + sb.ToString();
+            }
+            if (ext == null)
+            {
+                string[] allExts = MediaExts.Concat(ImageExts).Concat(new[] { ".txt", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".pdf", ".zip", ".7z", ".rar", ".exe", ".iso", ".json", ".csv", ".lrc", ".log" }).Distinct().ToArray();
+                int best = -1;
+                foreach (string e in allExts)
+                {
+                    string bare = e.Substring(1);
+                    int k = low.IndexOf(bare, StringComparison.Ordinal);
+                    while (k >= 0)
+                    {
+                        bool okL = k == 0 || !IsAsciiWord(low[k - 1]);
+                        int after = k + bare.Length;
+                        bool okR = after >= low.Length || !IsAsciiWord(low[after]);
+                        if (okL && okR) { if (best < 0 || k < best) { best = k; ext = e; } break; }
+                        k = low.IndexOf(bare, k + 1, StringComparison.Ordinal);
+                    }
+                }
+            }
+            if (ext != null) cmd.Pattern = "*" + ext;
+            else
+            {
+                string q = QuotedText(text);
+                if (!string.IsNullOrEmpty(q)) cmd.Keyword = q;
+            }
+            if (cmd.Pattern == null && string.IsNullOrEmpty(cmd.Keyword)) return null;   // 不知道找什么，交给模型
+            return cmd;
+        }
+
+        static string QuotedText(string text)
+        {
+            string[] pairs = { "“”", "\"\"", "「」", "‘’" };
+            foreach (string p in pairs)
+            {
+                int a = text.IndexOf(p[0]);
+                int b = text.IndexOf(p[1], a + 1);
+                if (a >= 0 && b > a + 1) return text.Substring(a + 1, b - a - 1).Trim();
+            }
+            return null;
         }
 
         static void Collect(AiCommand cmd, string pattern = null)
@@ -241,6 +338,12 @@ namespace AfmEst
             if (Kind == "bad") return Note;
             string n = Files.Count + " 个";
             string what = Pattern == null ? "文件" : Pattern;
+            if (Kind == "search")
+            {
+                string where = Roots.Count > 1 ? "本机 " + Roots.Count + " 个磁盘" : (Roots.Count > 0 ? Roots[0] : Dir);
+                string aim = Pattern != null ? Pattern : "名字含「" + Keyword + "」";
+                return "搜索 " + where + " 里的 " + aim + "（含子文件夹）。";
+            }
             if (Kind == "media")
                 return "把 " + Dir + " 里的 " + (Pattern == null ? "全部音视频" : what) + "（" + n + "）转成 " + Format
                      + "，输出到各自所在目录，文件名不变、只换扩展名 " + FormatExt() + "。";
@@ -272,6 +375,7 @@ namespace AfmEst
         public string Run(Control owner)
         {
             if (Kind == "bad") return Note;
+            if (Kind == "search") return RunSearch(owner);
             if (Files.Count == 0) return "这个目录里没有匹配的文件（" + Dir + (Pattern == null ? "" : " · " + Pattern) + "）。";
             if (Kind == "media") return RunMedia(owner);
             if (Kind == "image") return RunImage(owner);
@@ -286,6 +390,108 @@ namespace AfmEst
                 return "已打开校验面板（" + Files.Count + " 个文件），MD5 / SHA-256 可直接复制。";
             }
             return null;
+        }
+
+        const int MaxHits = 3000;
+
+        bool MatchName(string name)
+        {
+            if (Pattern != null)
+                return string.Equals(Path.GetExtension(name), Pattern.Substring(1), StringComparison.OrdinalIgnoreCase);
+            if (!string.IsNullOrEmpty(Keyword))
+                return name.IndexOf(Keyword, StringComparison.OrdinalIgnoreCase) >= 0;
+            return false;
+        }
+
+        static string SizeText(long n)
+        {
+            if (n >= 1073741824L) return (n / 1073741824.0).ToString("0.##") + " GB";
+            if (n >= 1048576L) return (n / 1048576.0).ToString("0.#") + " MB";
+            if (n >= 1024L) return (n / 1024.0).ToString("0.#") + " KB";
+            return n + " B";
+        }
+
+        string RunSearch(Control owner)
+        {
+            string aim = Pattern ?? ("名字含 " + Keyword);
+            var hits = new List<string>();
+            int dirs = 0, denied = 0;
+            bool capped = false;
+            var form = new TaskProgressForm("正在搜索 " + aim);
+            form.Work = delegate (TaskProgressForm p)
+            {
+                var stack = new Stack<string>();
+                for (int i = Roots.Count - 1; i >= 0; i--) stack.Push(Roots[i]);
+                while (stack.Count > 0)
+                {
+                    if (p.Cts.IsCancellationRequested) break;
+                    string d = stack.Pop();
+                    dirs++;
+                    if (dirs % 50 == 0) p.Report("已查 " + dirs + " 个文件夹，命中 " + hits.Count + " 个…", -1);
+                    try
+                    {
+                        foreach (string f in Directory.EnumerateFiles(d))
+                        {
+                            if (!MatchName(Path.GetFileName(f))) continue;
+                            lock (hits) hits.Add(f);
+                            if (hits.Count >= MaxHits) { capped = true; break; }
+                        }
+                    }
+                    catch { denied++; }
+                    if (capped) break;
+                    try
+                    {
+                        foreach (string sub in Directory.EnumerateDirectories(d))
+                        {
+                            string nm = Path.GetFileName(sub);
+                            if (string.Equals(nm, "$RECYCLE.BIN", StringComparison.OrdinalIgnoreCase)) continue;
+                            if (string.Equals(nm, "System Volume Information", StringComparison.OrdinalIgnoreCase)) continue;
+                            try
+                            {
+                                if ((new DirectoryInfo(sub).Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                            }
+                            catch { continue; }
+                            stack.Push(sub);
+                        }
+                    }
+                    catch { denied++; }
+                }
+            };
+            form.Run(owner);
+
+            var sb = new StringBuilder();
+            if (hits.Count == 0)
+            {
+                sb.Append("搜完 ").Append(dirs).Append(" 个文件夹，没找到 ").Append(aim).Append("。");
+                return sb.ToString();
+            }
+            hits.Sort(StringComparer.OrdinalIgnoreCase);
+            sb.Append("命中 ").Append(hits.Count).Append(" 个，扫描 ").Append(dirs).Append(" 个文件夹");
+            if (denied > 0) sb.Append("（").Append(denied).Append(" 个目录无权限已跳过）");
+            if (capped) sb.Append("；达到上限 ").Append(MaxHits).Append(" 个，只列这些");
+            sb.Append("：");
+            int show = Math.Min(hits.Count, 20);
+            for (int i = 0; i < show; i++)
+            {
+                string f = hits[i];
+                long len = 0;
+                try { len = new FileInfo(f).Length; } catch { }
+                sb.Append("\r\n· ").Append(f).Append(len > 0 ? "   " + SizeText(len) : "");
+            }
+            if (hits.Count > show) sb.Append("\r\n… 另有 ").Append(hits.Count - show).Append(" 个未列出");
+            try
+            {
+                string outFile = Path.Combine(AppPaths.DataDir, "搜索结果.txt");
+                var all = new StringBuilder();
+                all.Append("搜索 ").Append(aim).AppendLine();
+                all.Append("范围 ").Append(string.Join("；", Roots.ToArray())).AppendLine();
+                all.Append("命中 ").Append(hits.Count).AppendLine();
+                foreach (string f in hits) all.AppendLine(f);
+                File.WriteAllText(outFile, all.ToString(), Encoding.UTF8);
+                sb.Append("\r\n完整列表：").Append(outFile);
+            }
+            catch { }
+            return sb.ToString();
         }
 
         string RunMedia(Control owner)

@@ -35,3 +35,5 @@ ehthumbs.db
 Desktop.ini
 $RECYCLEBIN/
 .DS_Store
+## 程序运行产物
+AFM-EST-data/搜索结果.txt
