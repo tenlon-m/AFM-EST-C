@@ -470,7 +470,7 @@ namespace AfmEst
             _vBrowse = new Button { Text = "浏览" };
             _vOutDir = AddFieldWithButton(flow, "输出目录", new TextBox(), _vBrowse);
 
-            AddNote(flow, "输出目录留空则存到源文件旁边，文件名 <原名>.<新扩展名>；同名会先询问。", 34);
+            AddNote(flow, "留空则存源文件旁：<原名>.<新扩展名>；同名先询问。", 34);
 
             var chkRow = AddRow(flow, 26);
             _vAutoOpen = new CheckBox { Text = "完成后在预览里打开第一个", Dock = DockStyle.Left, Width = 210, Checked = true };

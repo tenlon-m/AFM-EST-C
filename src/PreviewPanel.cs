@@ -754,7 +754,7 @@ namespace AfmEst
             lv.Columns.Add("修改时间", 130);
             lv.BackColor = Theme.P.Surface;
             lv.ForeColor = Theme.P.Text;
-            var note = new Label { Dock = DockStyle.Bottom, Height = 22, ForeColor = Theme.P.SubtleText, Text = " 双击条目可解压到临时目录并用默认程序打开" };
+            var note = new Label { Dock = DockStyle.Bottom, Height = 22, ForeColor = Theme.P.SubtleText, Text = " 双击解压并打开" };
             try
             {
                 var entries = SevenZip.List(path);
@@ -1147,7 +1147,7 @@ namespace AfmEst
                 ShowHint("无法读取压缩包：" + ex.Message);
                 return;
             }
-            var note = new Label { Dock = DockStyle.Bottom, Height = 22, Text = " 双击条目可解压到临时目录并用默认程序打开", ForeColor = Theme.P.SubtleText };
+            var note = new Label { Dock = DockStyle.Bottom, Height = 22, Text = " 双击解压并打开", ForeColor = Theme.P.SubtleText };
             _host.Controls.Add(lv);
             _host.Controls.Add(note);
         }

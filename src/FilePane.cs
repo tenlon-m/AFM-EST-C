@@ -141,12 +141,12 @@ namespace AfmEst
             _nav.Items.AddRange(new ToolStripItem[] { _btnBack, _btnForward, _btnUp, btnRefresh, new ToolStripSeparator(), btnHome, btnComputer, new ToolStripSeparator(), _btnView, _btnGroup });
 
             // 明确标出“这个窗格现在就是工具栏/菜单操作的目标”，免得看错窗格操作错文件
-            _activeBadge = new ToolStripLabel("◀ 当前操作窗格");
+            _activeBadge = new ToolStripLabel("◀ 当前（左）");
             _activeBadge.Alignment = ToolStripItemAlignment.Right;
             _activeBadge.ForeColor = Theme.P.Accent;
             _activeBadge.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
             _activeBadge.Visible = false;
-            _activeBadge.ToolTipText = "上方工具栏与菜单里的复制/粘贴/删除等操作作用在这个窗格";
+            _activeBadge.ToolTipText = "工具栏操作作用于该窗格";
             _nav.Items.Add(_activeBadge);
             _nav.Enter += delegate { Activate(); };
 
@@ -358,7 +358,7 @@ namespace AfmEst
             if (_activeBadge != null)
             {
                 _activeBadge.Visible = active;
-                _activeBadge.Text = _isLeft ? "◀ 当前操作窗格（左）" : "◀ 当前操作窗格（右）";
+                _activeBadge.Text = _isLeft ? "◀ 当前（左）" : "◀ 当前（右）";
             }
             if (_addrPanel != null) _addrPanel.BackColor = active ? Theme.P.Toolbar : Theme.P.Window;
             if (List != null) List.BackColor = active ? Theme.P.Surface : Theme.P.SurfaceAlt;
@@ -1495,11 +1495,10 @@ namespace AfmEst
         {
             var items = GetSelectedItems();
             if (items.Count == 0) return "";
-            int dirs = items.Count(f => f.IsDir);
             bool computing;
             long size = SelectionTotal(out computing);
-            string tail = computing ? "  ·  合计计算中…" : (size > 0 ? "  ·  合计 " + Fmt.Size(size) : "");
-            return "已选择 " + items.Count + " 项" + (dirs > 0 ? "（含 " + dirs + " 个文件夹）" : "") + tail;
+            string tail = computing ? "  ·  合计中…" : (size > 0 ? "  ·  " + Fmt.Size(size) : "");
+            return "已选 " + items.Count + " 项" + tail;
         }
 
         // ------------------------------------------------------------ item actions

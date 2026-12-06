@@ -724,7 +724,7 @@ namespace AfmEst
             return b;
         }
 
-        // 操作目标提示：工具栏右侧那行字 + 每个按钮的悬停提示，都跟着当前窗格走
+        // 操作目标提示：状态栏那行字 + 每个按钮的悬停提示，都跟着当前窗格走
         readonly Dictionary<ToolStripButton, string> _paneTipBase = new Dictionary<ToolStripButton, string>();
 
         void RefreshPaneTips()
@@ -734,7 +734,7 @@ namespace AfmEst
             string path = ActivePane.CurrentPath == FilePane.ComputerPath ? "此电脑" : ActivePane.CurrentPath;
             foreach (var kv in _paneTipBase)
             {
-                try { kv.Key.ToolTipText = kv.Value + "\n→ 作用在" + side + "：" + path; } catch { }
+                try { kv.Key.ToolTipText = kv.Value + "\n→ " + side + "：" + path; } catch { }
             }
         }
 
@@ -745,8 +745,8 @@ namespace AfmEst
             string path = ActivePane.CurrentPath == FilePane.ComputerPath ? "此电脑" : ActivePane.CurrentPath;
             int sel = 0;
             try { sel = ActivePane.GetSelectedPaths().Count; } catch { }
-            _lblTarget.Text = "操作目标：" + side + " · " + ShortPath(path) + "   ⇄";
-            _lblTarget.ToolTipText = "上方工具栏与菜单里的文件操作都作用在" + side + "。\n当前目录：" + path
+            _lblTarget.Text = "目标：" + side + " · " + ShortPath(path) + "   ⇄";
+            _lblTarget.ToolTipText = "工具栏与菜单操作作用于" + side + "\n当前目录：" + path
                 + (sel > 0 ? "\n已选中 " + sel + " 项" : "")
                 + "\n点这行字可在左右窗格之间切换操作目标。";
             if (_lblTarget.IsLink)
@@ -800,7 +800,7 @@ namespace AfmEst
             var s = new StatusStrip();
             s.SizingGrip = true;
             // 操作目标放在状态栏最左：写着当前是哪个窗格、停在哪，点一下切换窗格
-            _lblTarget = new ToolStripStatusLabel("操作目标：—");
+            _lblTarget = new ToolStripStatusLabel("目标：—");
             _lblTarget.AutoSize = true;
             _lblTarget.IsLink = true;
             _lblTarget.LinkBehavior = LinkBehavior.HoverUnderline;

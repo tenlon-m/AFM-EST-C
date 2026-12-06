@@ -613,7 +613,7 @@ namespace AfmEst
             string model = string.IsNullOrEmpty(AppConfig.Ai.Model) ? "(未选择模型)" : AppConfig.Ai.Model;
             _lblConfig.Text = prov + " · " + model + " · " + url;
             if (string.IsNullOrEmpty(AppConfig.Ai.Model) || string.IsNullOrEmpty(AppConfig.Ai.BaseUrl))
-                _status.Text = "未配置模型：点右上「AI 配置」填写服务地址与 API Key，或点「模型管理」导入本地模型";
+                _status.Text = "未配置模型：点「AI 配置」填地址与 Key，或「模型管理」拉取本地模型";
         }
 
         void OpenConfig(bool modelsTab = false)
