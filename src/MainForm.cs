@@ -3067,6 +3067,16 @@ namespace AfmEst
             }
         }
 
+        // 在右侧「对比」栏按给定路径直接开比（AI 对话里的“对比 X 和 Y”走这里）
+        public void ShowDiff(List<string> paths)
+        {
+            if (paths == null || paths.Count == 0) return;
+            var ok = paths.FindAll(x => File.Exists(x) || Directory.Exists(x));
+            if (ok.Count == 0) return;
+            ShowToolPanel(_tabDiff);
+            _diff.SetFiles(ok.Count > 2 ? ok.GetRange(0, 2) : ok);
+        }
+
         void ApplySplitterPositions()
         {
             try
@@ -3388,6 +3398,39 @@ namespace AfmEst
             catch (Exception ex) { Log.Warn("帮助窗口渲染失败: " + ex.Message); }
         }
 
+        // 被 AI 对话调用：把左窗格定位到某个结果（搜索命中、转换输出等）
+        public void LocateInLeftPane(string path)
+        {
+            if (string.IsNullOrEmpty(path) || LeftPane == null) return;
+            try
+            {
+                LeftPane.Activate();
+                if (File.Exists(path))
+                {
+                    string dir = Path.GetDirectoryName(path);
+                    if (!string.IsNullOrEmpty(dir)) LeftPane.Navigate(dir);
+                    LeftPane.SelectPath(path);
+                }
+                else if (Directory.Exists(path))
+                {
+                    LeftPane.Navigate(path);
+                }
+                Application.DoEvents();
+                UpdateStatus();
+            }
+            catch { }
+        }
+
+        // 被 AI 对话调用：在「对比」标签里比较两个路径，返回摘要文字
+        public string StartDiff(string a, string b)
+        {
+            if (_diff == null) return "";
+            ShowToolPanel(_tabDiff);
+            _diff.SetFiles(new List<string> { a, b });
+            Application.DoEvents();
+            return _diff.SummaryText;
+        }
+
         void RunAiCmdTest()
         {
             var sb = new System.Text.StringBuilder();
@@ -3404,7 +3447,10 @@ namespace AfmEst
                 {
                     sb.AppendLine("类型: " + cmd.Kind);
                     sb.AppendLine("目录: " + cmd.Dir + (cmd.DirFromPrompt ? "  （来自原话）" : "  （当前窗格）"));
-                    sb.AppendLine("匹配: " + (cmd.Pattern ?? "全部") + "，共 " + cmd.Files.Count + " 个文件");
+                    if (cmd.Kind == "diff" && cmd.Pair.Count == 2)
+                        sb.AppendLine("对比: " + cmd.Pair[0] + "  ↔  " + cmd.Pair[1]);
+                    else
+                        sb.AppendLine("匹配: " + (cmd.Pattern ?? "全部") + "，共 " + cmd.Files.Count + " 个文件");
                     sb.AppendLine("说明: " + cmd.Title());
                     if (!string.IsNullOrEmpty(cmd.Note)) sb.AppendLine("提醒: " + cmd.Note);
                     foreach (string f in cmd.Files.Take(5)) sb.AppendLine("  · " + f);
@@ -3413,6 +3459,11 @@ namespace AfmEst
                         TaskProgressForm.AutoRun = true;
                         string r = cmd.Run(this);
                         sb.AppendLine("执行: " + (r ?? "已取消"));
+                        sb.AppendLine("左窗格: " + LeftPane.CurrentPath);
+                        var selNow = LeftPane.GetSelectedPaths();
+                        sb.AppendLine("左窗格选中: " + (selNow == null || selNow.Count == 0
+                            ? "无"
+                            : string.Join("、", selNow.Take(3).Select(x => Path.GetFileName(x)).ToArray())));
                     }
                 }
             }

@@ -231,6 +231,9 @@ namespace AfmEst
             }
         }
 
+        // 给对话区回一句结果摘要（“新增 X 行 · 删除 Y 行 · 相同 Z 行”或文件夹差异统计）
+        public string SummaryText { get { return _summary == null ? "" : _summary.Text; } }
+
         public void SetFiles(List<string> paths)
         {
             if (paths == null) return;

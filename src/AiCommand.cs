@@ -25,6 +25,8 @@ namespace AfmEst
         public List<string> Files = new List<string>();
         public List<string> Roots = new List<string>();   // 搜索用：要扫的根目录
         public string Keyword;                            // 搜索用：文件名关键字
+        public List<string> Pair = new List<string>();    // 对比用：左右两个路径
+        public List<string> Hits = new List<string>();    // 搜索命中的文件（供窗格定位）
 
         static readonly string[] AudioTargets = { "MP3", "M4A", "AAC", "WAV", "FLAC", "OGG" };
         static readonly string[] VideoTargets = { "MP4", "MKV", "MOV", "AVI", "WEBM", "FLV" };
@@ -44,11 +46,12 @@ namespace AfmEst
             if (text.Length < 4) return null;
             string low = text.ToLowerInvariant();
 
-            string wZip, wHash, wConv, wFind;
+            string wZip, wHash, wConv, wFind, wDiff;
             int kZip = IndexOfAny(low, new[] { "压缩", "打包" }, out wZip);
             int kHash = IndexOfAny(low, new[] { "md5", "sha256", "哈希", "校验值", "校验和" }, out wHash);
             int kConv = IndexOfAny(low, new[] { "转换", "转成", "转为", "转码", "导出为", "换个格式", "换成", "变成" }, out wConv);
             int kFind = IndexOfAny(low, new[] { "搜索", "搜一下", "搜出", "查找", "找一下", "找出", "列出", "找找" }, out wFind);
+            int kDiff = IndexOfAny(low, new[] { "对比", "比较", "差异", "差别", "diff" }, out wDiff);
 
             // 几个动作里取最靠前的那个；都没有就不是指令
             string kind = null; int kw = -1;
@@ -56,10 +59,12 @@ namespace AfmEst
             if (kHash >= 0 && (kw < 0 || kHash < kw)) { kw = kHash; kind = "hash"; }
             if (kZip >= 0 && (kw < 0 || kZip < kw)) { kw = kZip; kind = "zip"; }
             if (kFind >= 0 && (kw < 0 || kFind < kw)) { kw = kFind; kind = "search"; }
+            if (kDiff >= 0 && (kw < 0 || kDiff < kw)) { kw = kDiff; kind = "diff"; }
             if (kind == null) return null;
 
             var cmd = new AiCommand();
             if (kind == "search") return ParseSearch(text, low, cmd, currentDir);
+            if (kind == "diff") return ParseDiff(text, low, cmd, currentDir);
             string path = null;
             int at;
             string cand = ExtractPath(text, out at);
@@ -144,6 +149,51 @@ namespace AfmEst
             else Collect(cmd, null);
             cmd.Kind = kind;
             return cmd;
+        }
+
+        static AiCommand ParseDiff(string text, string low, AiCommand cmd, string currentDir)
+        {
+            var all = ExtractPaths(text);
+            var ok = new List<string>();
+            foreach (string p in all)
+            {
+                if (string.IsNullOrEmpty(p)) continue;
+                if (!Directory.Exists(p) && !File.Exists(p)) continue;
+                if (!ok.Contains(p)) ok.Add(p);
+            }
+            bool cur = low.Contains("当前") || low.Contains("此文件夹") || low.Contains("当前目录") || low.Contains("这里");
+            if (ok.Count >= 2) { cmd.Pair.Add(ok[0]); cmd.Pair.Add(ok[1]); }
+            else if (ok.Count == 1 && cur && !string.IsNullOrEmpty(currentDir)) { cmd.Pair.Add(currentDir); cmd.Pair.Add(ok[0]); }
+            else return null;    // 凑不齐两个路径，交给模型问清楚
+
+            bool d1 = Directory.Exists(cmd.Pair[0]), d2 = Directory.Exists(cmd.Pair[1]);
+            if (d1 != d2)
+            {
+                cmd.Kind = "bad";
+                cmd.Note = "一个是文件、一个是文件夹，没法直接对比。";
+                return cmd;
+            }
+            cmd.Kind = "diff";
+            cmd.Dir = d1 ? cmd.Pair[0] : Path.GetDirectoryName(cmd.Pair[0]);
+            return cmd;
+        }
+
+        // 从一句话里抠出所有“X:\...”路径（能带中文），逐个用存在性校正尾部多出来的说明文字
+        static List<string> ExtractPaths(string text)
+        {
+            var list = new List<string>();
+            int i = 0;
+            while (i < text.Length - 2)
+            {
+                int at;
+                string cand = ExtractPath(text.Substring(i), out at);
+                if (at < 0) break;
+                int abs = i + at;
+                string p = TrimPath(text.Substring(abs));
+                if (!string.IsNullOrEmpty(p)) list.Add(p);
+                i = abs + (p != null ? Math.Max(1, Math.Min(p.Length, text.Length - abs)) : 1);
+            }
+            return list;
         }
 
         static AiCommand ParseSearch(string text, string low, AiCommand cmd, string currentDir)
@@ -344,6 +394,8 @@ namespace AfmEst
                 string aim = Pattern != null ? Pattern : "名字含「" + Keyword + "」";
                 return "搜索 " + where + " 里的 " + aim + "（含子文件夹）。";
             }
+            if (Kind == "diff")
+                return "对比 " + Pair[0] + "\r\n与 " + Pair[1] + "\r\n（" + (Directory.Exists(Pair[0]) ? "文件夹逐个文件比" : "两个文件逐行比") + "）";
             if (Kind == "media")
                 return "把 " + Dir + " 里的 " + (Pattern == null ? "全部音视频" : what) + "（" + n + "）转成 " + Format
                      + "，输出到各自所在目录，文件名不变、只换扩展名 " + FormatExt() + "。";
@@ -376,6 +428,7 @@ namespace AfmEst
         {
             if (Kind == "bad") return Note;
             if (Kind == "search") return RunSearch(owner);
+            if (Kind == "diff") return RunDiff(owner);
             if (Files.Count == 0) return "这个目录里没有匹配的文件（" + Dir + (Pattern == null ? "" : " · " + Pattern) + "）。";
             if (Kind == "media") return RunMedia(owner);
             if (Kind == "image") return RunImage(owner);
@@ -411,10 +464,245 @@ namespace AfmEst
             return n + " B";
         }
 
+        string RunDiff(Control owner)
+        {
+            string a = Pair[0], b = Pair[1];
+            bool da = Directory.Exists(a), db = Directory.Exists(b);
+            if (da != db) return "一个是文件、一个是文件夹，没法直接比。";
+            string text = da ? DiffFolders(a, b) : DiffFiles(a, b);
+            var main = owner != null ? owner.FindForm() as MainForm : null;
+            if (main != null)
+            {
+                try
+                {
+                    main.StartDiff(a, b);
+                    return text + "\r\n\r\n完整对照已在右侧「对比」栏打开（红=仅左有、绿=仅右有，可导出报告）。";
+                }
+                catch { }
+            }
+            return text;
+        }
+
+        // 两个文件：文本按行比，其它按大小/MD5 比
+        string DiffFiles(string a, string b)
+        {
+            var sb = new StringBuilder();
+            var fa = new FileInfo(a);
+            var fb = new FileInfo(b);
+            sb.Append("文件对比\r\n").Append(a).Append("\r\n↔ ").Append(b).Append("\r\n");
+            sb.Append("大小：").Append(SizeText(fa.Length)).Append(" ↔ ").Append(SizeText(fb.Length)).Append("\r\n");
+
+            bool canText = IsTextExt(a) && IsTextExt(b) && fa.Length < 4 * 1024 * 1024 && fb.Length < 4 * 1024 * 1024;
+            if (canText)
+            {
+                string[] la = ReadAllLinesSafe(a);
+                string[] lb = ReadAllLinesSafe(b);
+                if (la != null && lb != null)
+                {
+                    sb.Append("行数：").Append(la.Length).Append(" 行 ↔ ").Append(lb.Length).Append(" 行\r\n");
+                    int[] diff;
+                    var lines = LineDiff(la, lb, out diff);
+                    if (lines != null)
+                    {
+                        sb.Append("相同 ").Append(diff[0]).Append(" 行，仅左有 ").Append(diff[1]).Append(" 行，仅右有 ").Append(diff[2]).Append(" 行。");
+                        if (diff[1] == 0 && diff[2] == 0) return sb.Append("\r\n内容逐行一致。").ToString();
+                        sb.Append("\r\n前几处差异：");
+                        int shown = 0;
+                        foreach (string l in lines)
+                        {
+                            if (shown++ >= 8) break;
+                            sb.Append("\r\n· ").Append(l);
+                        }
+                        if (lines.Count > 8) sb.Append("\r\n… 另有 ").Append(lines.Count - 8).Append(" 处");
+                        return sb.ToString();
+                    }
+                }
+            }
+            // 二进制或太大：比大小 + MD5
+            bool same = fa.Length == fb.Length && Md5Of(a) == Md5Of(b);
+            sb.Append(same ? "两个文件内容完全相同（MD5 一致）。" : "两个文件内容不同（MD5 或大小不一致）。");
+            if (!same && fa.Length == fb.Length) sb.Append("\r\n大小相同但内容不同，说明不是同一份文件。");
+            return sb.ToString();
+        }
+
+        // 两个文件夹：按相对路径 + 大小比
+        string DiffFolders(string a, string b)
+        {
+            var ma = MapDir(a);
+            var mb = MapDir(b);
+            long sizeA = 0, sizeB = 0;
+            foreach (var v in ma.Values) sizeA += v;
+            foreach (var v in mb.Values) sizeB += v;
+
+            var onlyA = new List<string>();
+            var onlyB = new List<string>();
+            var diffSize = new List<string>();
+            int same = 0;
+            foreach (var kv in ma)
+            {
+                long o;
+                if (!mb.TryGetValue(kv.Key, out o)) onlyA.Add(kv.Key);
+                else if (o != kv.Value) diffSize.Add(kv.Key);
+                else same++;
+            }
+            foreach (string k in mb.Keys) if (!ma.ContainsKey(k)) onlyB.Add(k);
+
+            var sb = new StringBuilder();
+            sb.Append("文件夹对比\r\n").Append(a).Append("\r\n↔ ").Append(b).Append("\r\n");
+            sb.Append("左侧 ").Append(ma.Count).Append(" 个文件（").Append(SizeText(sizeA)).Append("），右侧 ")
+              .Append(mb.Count).Append(" 个（").Append(SizeText(sizeB)).Append("）\r\n");
+            sb.Append("同名同大小 ").Append(same).Append("，仅左有 ").Append(onlyA.Count)
+              .Append("，仅右有 ").Append(onlyB.Count).Append("，大小不同 ").Append(diffSize.Count).Append("。");
+
+            AppendList(sb, "仅左有", onlyA);
+            AppendList(sb, "仅右有", onlyB);
+            if (diffSize.Count > 0)
+            {
+                sb.Append("\r\n大小不同：");
+                int n = 0;
+                foreach (string k in diffSize)
+                {
+                    if (n++ >= 8) { sb.Append("\r\n… 另有 ").Append(diffSize.Count - 8).Append(" 个"); break; }
+                    sb.Append("\r\n· ").Append(k).Append("   ").Append(SizeText(ma[k])).Append(" ↔ ").Append(SizeText(mb[k]));
+                }
+            }
+            if (onlyA.Count == 0 && onlyB.Count == 0 && diffSize.Count == 0) sb.Append("\r\n两边的文件名和大小完全一致。");
+            return sb.ToString();
+        }
+
+        static void AppendList(StringBuilder sb, string title, List<string> list)
+        {
+            if (list.Count == 0) return;
+            sb.Append("\r\n").Append(title).Append("：");
+            int n = 0;
+            foreach (string k in list)
+            {
+                if (n++ >= 8) { sb.Append("\r\n… 另有 ").Append(list.Count - 8).Append(" 个"); break; }
+                sb.Append("\r\n· ").Append(k);
+            }
+        }
+
+        static Dictionary<string, long> MapDir(string root)
+        {
+            var map = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            var stack = new Stack<string>();
+            stack.Push(root);
+            while (stack.Count > 0)
+            {
+                string d = stack.Pop();
+                try
+                {
+                    foreach (string f in Directory.EnumerateFiles(d))
+                    {
+                        string rel = f.Substring(root.Length).TrimStart('\\');
+                        try { map[rel] = new FileInfo(f).Length; } catch { map[rel] = 0; }
+                    }
+                    foreach (string sub in Directory.EnumerateDirectories(d))
+                    {
+                        try { if ((new DirectoryInfo(sub).Attributes & FileAttributes.ReparsePoint) != 0) continue; } catch { continue; }
+                        stack.Push(sub);
+                    }
+                }
+                catch { }
+            }
+            return map;
+        }
+
+        // 逐行比：先做 LCS；行数太多时退化成“行内容集合”比较
+        List<string> LineDiff(string[] la, string[] lb, out int[] stat)
+        {
+            stat = new int[3];
+            var detail = new List<string>();
+            int n = la.Length, m = lb.Length;
+            if ((long)n * m > 4000000)
+            {
+                var ca = new Dictionary<string, int>(StringComparer.Ordinal);
+                foreach (string l in la) { int c; ca.TryGetValue(l, out c); ca[l] = c + 1; }
+                var cb = new Dictionary<string, int>(StringComparer.Ordinal);
+                foreach (string l in lb) { int c; cb.TryGetValue(l, out c); cb[l] = c + 1; }
+                int same = 0;
+                foreach (var kv in ca) { int c2; cb.TryGetValue(kv.Key, out c2); same += Math.Min(kv.Value, c2); }
+                stat[0] = same; stat[1] = n - same; stat[2] = m - same;
+                detail.Add("两边行数较多，按行内容集合比较（不标行号）");
+                foreach (var kv in ca) { int c2; cb.TryGetValue(kv.Key, out c2); if (kv.Value > c2) detail.Add("仅左：" + Snip(kv.Key)); }
+                foreach (var kv in cb) { int c2; ca.TryGetValue(kv.Key, out c2); if (kv.Value > c2) detail.Add("仅右：" + Snip(kv.Key)); }
+                return detail;
+            }
+
+            int[,] dp = new int[n + 1, m + 1];
+            for (int i = n - 1; i >= 0; i--)
+                for (int j = m - 1; j >= 0; j--)
+                    dp[i, j] = string.Equals(la[i], lb[j], StringComparison.Ordinal) ? dp[i + 1, j + 1] + 1 : Math.Max(dp[i + 1, j], dp[i, j + 1]);
+            int sameLines = dp[0, 0];
+            stat[0] = sameLines;
+            stat[1] = n - sameLines;
+            stat[2] = m - sameLines;
+
+            int x = 0, y = 0, lineNoA = 1, lineNoB = 1;
+            while (x < n && y < m)
+            {
+                if (string.Equals(la[x], lb[y], StringComparison.Ordinal)) { x++; y++; lineNoA++; lineNoB++; continue; }
+                if (dp[x + 1, y] >= dp[x, y + 1]) { detail.Add("第 " + lineNoA + " 行 仅左：" + Snip(la[x])); x++; lineNoA++; }
+                else { detail.Add("第 " + lineNoB + " 行 仅右：" + Snip(lb[y])); y++; lineNoB++; }
+                if (detail.Count > 40) break;
+            }
+            while (x < n && detail.Count <= 40) { detail.Add("第 " + lineNoA + " 行 仅左：" + Snip(la[x])); x++; lineNoA++; }
+            while (y < m && detail.Count <= 40) { detail.Add("第 " + lineNoB + " 行 仅右：" + Snip(lb[y])); y++; lineNoB++; }
+            return detail;
+        }
+
+        static string Snip(string s)
+        {
+            if (s == null) return "";
+            s = s.Replace("\t", " ").Trim();
+            return s.Length > 70 ? s.Substring(0, 70) + "…" : (s.Length == 0 ? "（空行）" : s);
+        }
+
+        static bool IsTextExt(string path)
+        {
+            string e = Path.GetExtension(path).ToLowerInvariant();
+            string[] ok = { ".txt", ".md", ".log", ".ini", ".cfg", ".conf", ".json", ".xml", ".html", ".htm", ".css", ".js", ".ts", ".cs", ".py", ".java", ".c", ".cpp", ".h", ".hpp", ".sql", ".bat", ".cmd", ".ps1", ".sh", ".yml", ".yaml", ".csv", ".lrc", ".srt", ".sln", ".csproj", ".props", ".targets" };
+            return Array.IndexOf(ok, e) >= 0;
+        }
+
+        static string[] ReadAllLinesSafe(string path)
+        {
+            try
+            {
+                var enc = Encoding.UTF8;
+                using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                {
+                    var buf = new byte[Math.Min(fs.Length, 4 * 1024 * 1024)];
+                    int read = fs.Read(buf, 0, buf.Length);
+                    if (read >= 2 && buf[0] == 0xFF && buf[1] == 0xFE) enc = Encoding.Unicode;
+                    else if (read >= 3 && buf[0] == 0xEF && buf[1] == 0xBB && buf[2] == 0xBF) enc = Encoding.UTF8;
+                }
+                return File.ReadAllLines(path, enc);
+            }
+            catch { return null; }
+        }
+
+        static string Md5Of(string path)
+        {
+            try
+            {
+                using (var md5 = System.Security.Cryptography.MD5.Create())
+                using (var fs = File.OpenRead(path))
+                {
+                    byte[] h = md5.ComputeHash(fs);
+                    var sb = new StringBuilder();
+                    foreach (byte x in h) sb.Append(x.ToString("x2"));
+                    return sb.ToString();
+                }
+            }
+            catch { return "?"; }
+        }
+
         string RunSearch(Control owner)
         {
             string aim = Pattern ?? ("名字含 " + Keyword);
-            var hits = new List<string>();
+            var hits = Hits;
+            hits.Clear();
             int dirs = 0, denied = 0;
             bool capped = false;
             var form = new TaskProgressForm("正在搜索 " + aim);
@@ -479,6 +767,18 @@ namespace AfmEst
                 sb.Append("\r\n· ").Append(f).Append(len > 0 ? "   " + SizeText(len) : "");
             }
             if (hits.Count > show) sb.Append("\r\n… 另有 ").Append(hits.Count - show).Append(" 个未列出");
+
+            // 默认在左侧窗格定位第 1 个结果，省得再自己找一遍
+            var main = owner != null ? owner.FindForm() as MainForm : null;
+            if (main != null)
+            {
+                try
+                {
+                    main.LocateInLeftPane(hits[0]);
+                    sb.Append("\r\n已在左窗格定位第 1 个结果：").Append(Path.GetFileName(hits[0]));
+                }
+                catch { }
+            }
             try
             {
                 string outFile = Path.Combine(AppPaths.DataDir, "搜索结果.txt");
