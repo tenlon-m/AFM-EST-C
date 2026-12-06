@@ -112,6 +112,8 @@ namespace AfmEst
                     if (string.Equals(args[i], "--audittest", StringComparison.OrdinalIgnoreCase)) form.AuditTestPath = args[i + 1];
                     if (string.Equals(args[i], "--left", StringComparison.OrdinalIgnoreCase)) form.LeftStartPath = args[i + 1];
                     if (string.Equals(args[i], "--right", StringComparison.OrdinalIgnoreCase)) form.RightStartPath = args[i + 1];
+                    if (string.Equals(args[i], "--mediaerr", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length) form.MediaErrPath = args[i + 1];
+                    if (string.Equals(args[i], "--convbad", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length) form.ConvBadPath = args[i + 1];
                     if (string.Equals(args[i], "--searchdrop", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length) form.SearchDropPath = args[i + 1];
                     if (string.Equals(args[i], "--navmenu", StringComparison.OrdinalIgnoreCase)) form.NavMenuFor = args[i + 1];
                     if (string.Equals(args[i], "--crumbmenu", StringComparison.OrdinalIgnoreCase)) form.CrumbMenuPath = args[i + 1];

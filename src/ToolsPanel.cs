@@ -600,7 +600,7 @@ namespace AfmEst
             }
 
             var errors = new StringBuilder();
-            int done = 0, skipped = 0;
+            int done = 0, skipped = 0, rescued = 0;
             string firstOut = null;
             var form = new TaskProgressForm("正在转换音视频（" + (Media.IsAudioTarget(target) ? "仅音频" : target) + "）");
             form.Work = delegate (TaskProgressForm p)
@@ -622,8 +622,8 @@ namespace AfmEst
                     bool ok = Media.Convert(input, output, target, quality, resolution, dur,
                         delegate (int pct) { if (pct >= 0) p.Report(idx + "/" + total + "  " + Path.GetFileName(input) + "   " + pct + "%", basePct + pct * span / 100); },
                         p.Cts.Token, out err);
-                    if (ok) { done++; if (firstOut == null) firstOut = output; }
-                    else if (err != "已取消") lock (errors) errors.AppendLine(Path.GetFileName(input) + "：" + err);
+                    if (ok) { done++; if (Media.LastTolerant) rescued++; if (firstOut == null) firstOut = output; }
+                    else if (err != "已取消") lock (errors) errors.AppendLine("· " + Path.GetFileName(input) + "\r\n  " + err);
                     p.Report(idx + "/" + total + "  完成 " + done + " 个", idx * 100 / total);
                     if (p.Cts.IsCancellationRequested) break;
                 }
@@ -633,13 +633,17 @@ namespace AfmEst
             var sb = new StringBuilder();
             sb.Append("完成 ").Append(done).Append(" / ").Append(jobs.Count);
             if (skipped > 0) sb.Append("，跳过 ").Append(skipped);
-            if (errors.Length > 0) sb.Append("，失败 ").Append(errors.ToString().Split('\n').Count(x => x.Trim().Length > 0));
+            if (rescued > 0) sb.Append("（其中 ").Append(rescued).Append(" 个走容错模式）");
+            if (errors.Length > 0) sb.Append("，失败 ").Append(errors.ToString().Split('\n').Count(x => x.Trim().StartsWith("·")));
             _vInfo.Text = sb.ToString();
             if (StatusChanged != null) StatusChanged("音视频转换：" + sb.ToString());
 
             if (errors.Length > 0)
             {
-                Msg.Warn("有文件没转成功：\n\n" + errors.ToString().Trim() + "\n\n常见原因：目标格式不支持源文件的编码、磁盘空间不足、文件被占用。");
+                int bad = errors.ToString().Split('\n').Count(x => x.Trim().StartsWith("·"));
+                Msg.Warn("有 " + bad + " 个文件没转成功：\n\n" + errors.ToString().Trim()
+                    + "\n\n（原因已按 ffmpeg 的原始报错翻译；完整输出见 AFM-EST-data\\afm-est.log）"
+                    + (rescued > 0 ? "\n另有 " + rescued + " 个文件源数据有小问题，已用容错模式转成功。" : ""));
                 return;
             }
             if (done > 0 && _vAutoOpen.Checked && firstOut != null)

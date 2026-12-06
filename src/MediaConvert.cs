@@ -243,8 +243,117 @@ namespace AfmEst
                                    double seconds, Action<int> progress, CancellationToken ct, out string error)
         {
             error = null;
+            LastTolerant = false;
             if (!Available) { error = "没找到 ffmpeg.exe"; return false; }
             string args = BuildArgs(input, output, target, quality, resolution);
+
+            string err1;
+            if (RunFfmpeg(args, output, seconds, progress, ct, out err1))
+            {
+                if (progress != null) progress(100);
+                return File.Exists(output);
+            }
+            if (err1 == "已取消") { error = err1; return false; }
+
+            // 严格模式整段失败时再试一次：放宽解码容错，很多“只坏了几帧”的文件能救回来
+            string tolerant = "-err_detect ignore_err -max_error_rate 1.0 -fflags +discardcorrupt " + args;
+            string err2;
+            if (RunFfmpeg(tolerant, output, seconds, progress, ct, out err2))
+            {
+                LastTolerant = true;
+                if (progress != null) progress(100);
+                return File.Exists(output);
+            }
+            if (err2 == "已取消") { error = err2; return false; }
+
+            // 两次都失败：抽样解码前 2 秒确认是不是源文件的问题，再把 ffmpeg 原文翻成人话
+            string why;
+            bool decodable = CanDecode(input, out why);
+            error = Diagnose(err2.Length > 0 ? err2 : err1, decodable, why);
+            try
+            {
+                string raw = (err2.Length > 0 ? err2 : err1) ?? "";
+                Log.Warn("音视频转换失败：" + Path.GetFileName(input) + " | 抽样解码" + (decodable ? "正常" : "也失败") + " | " + Shorten(raw, 800));
+            }
+            catch { }
+            return false;
+        }
+
+        /// <summary>上一次转换是否靠“容错模式”救回来的（界面上说明一句）</summary>
+        public static bool LastTolerant { get; private set; }
+
+        // 抽样解码前 2 秒：顺利解出来说明源文件没坏，问题在编码/输出侧
+        public static bool CanDecode(string file, out string why)
+        {
+            why = null;
+            if (!Available || string.IsNullOrEmpty(file)) return false;
+            try
+            {
+                string o, e;
+                Exec(FfmpegPath, "-hide_banner -nostdin -v error -t 2 -i \"" + file + "\" -vn -f null -", 20000, out o, out e);
+                string all = ((o ?? "") + "\n" + (e ?? "")).Trim();
+                if (all.Length == 0) return true;
+                why = Excerpt(all);
+                return false;
+            }
+            catch (Exception ex) { why = ex.Message; return false; }
+        }
+
+        // 把 ffmpeg 的英文报错翻成用户能看懂的结论（附一小段原文）
+        public static string Diagnose(string raw, bool decodable, string decodeWhy)
+        {
+            string t = raw ?? "";
+            string rawPart = Excerpt(!decodable && !string.IsNullOrEmpty(decodeWhy) ? decodeWhy : t);
+
+            bool decodeBroken = t.Contains("Prediction is not allowed") || t.Contains("invalid band type")
+                || t.Contains("Decode error rate") || t.Contains("Error submitting packet to decoder")
+                || t.Contains("Reserved bit set") || t.Contains("channel element")
+                || (!decodable && t.Contains("Invalid data found when processing input"));
+
+            if (decodeBroken)
+                return "源文件的音轨数据坏了、或不是标准 AAC/MP3（ffmpeg 解不出来，这种文件换个播放器一般也没声）。"
+                     + "建议重新下载或换个来源的源文件。" + (rawPart.Length > 0 ? " 原始信息：" + rawPart : "");
+            if (t.Contains("moov atom not found"))
+                return "文件没下载完或已损坏（找不到 moov 头），换一个完整的源文件。" + (rawPart.Length > 0 ? " 原始信息：" + rawPart : "");
+            if (t.Contains("No such file or directory") || t.Contains("Error opening input"))
+                return "源文件打不开：可能已被移动/删除，或路径里有程序不认的字符。" + (rawPart.Length > 0 ? " 原始信息：" + rawPart : "");
+            if (t.Contains("No space left on device"))
+                return "磁盘空间不足，换个输出目录或清理磁盘后再试。" + (rawPart.Length > 0 ? " 原始信息：" + rawPart : "");
+            if (t.Contains("Permission denied") || t.Contains("being used by another process") || t.Contains("Device or resource busy"))
+                return "文件被别的程序占用（播放器/同步盘/杀软），关掉占用它的程序再试。" + (rawPart.Length > 0 ? " 原始信息：" + rawPart : "");
+            if (t.Contains("Unknown encoder") || t.Contains("Encoder not found") || t.Contains("Unknown decoder"))
+                return "本机这版 ffmpeg 没带对应的编码器，换个目标格式（如 MP3 / MP4）再试。" + (rawPart.Length > 0 ? " 原始信息：" + rawPart : "");
+            if (t.Contains("not supported in container") || t.Contains("Could not write header"))
+                return "目标容器装不下源的编码，换目标格式或改用重编码（别选「原样复制」）。" + (rawPart.Length > 0 ? " 原始信息：" + rawPart : "");
+            if (t.Contains("Nothing was written into output file") || t.Contains("Output file is empty"))
+                return "一个数据包都没写出来——源文件解不了码，或里面没有能用的音视频轨。" + (rawPart.Length > 0 ? " 原始信息：" + rawPart : "");
+            if (t.Contains("Output file #0 does not contain any stream"))
+                return "产物里没有音视频轨（源文件缺对应的流）。" + (rawPart.Length > 0 ? " 原始信息：" + rawPart : "");
+            return (rawPart.Length > 0 ? rawPart : "ffmpeg 执行失败，但没有给出原因。");
+        }
+
+        // 日志去重、截断：同一句重复几十遍没有意义
+        static string Excerpt(string log)
+        {
+            if (string.IsNullOrEmpty(log)) return "";
+            var seen = new List<string>();
+            foreach (string raw in log.Replace("\r", "").Split('\n'))
+            {
+                string line = raw.Trim();
+                if (line.Length == 0 || line == "Conversion failed!") continue;
+                if (seen.Contains(line)) continue;
+                seen.Add(line);
+                if (seen.Count >= 2) break;
+            }
+            if (seen.Count == 0) return "";
+            string s = string.Join(" | ", seen.ToArray());
+            return s.Length <= 220 ? s : s.Substring(0, 220) + "…";
+        }
+
+        // 真正执行一次 ffmpeg，失败时删掉半成品
+        static bool RunFfmpeg(string args, string output, double seconds, Action<int> progress, CancellationToken ct, out string error)
+        {
+            error = null;
             string cmdline = "-hide_banner -nostdin -y -progress pipe:1 -nostats -loglevel error " + args;
             try
             {
@@ -300,13 +409,12 @@ namespace AfmEst
                     {
                         string msg;
                         lock (errBuf) msg = errBuf.ToString().Trim();
-                        error = Shorten(msg, 400);
+                        error = Shorten(msg, 600);
                         if (string.IsNullOrEmpty(error)) error = "ffmpeg 退出码 " + p.ExitCode;
                         try { if (File.Exists(output)) File.Delete(output); } catch { }
                         return false;
                     }
                 }
-                if (progress != null) progress(100);
                 return File.Exists(output);
             }
             catch (Exception ex)

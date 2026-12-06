@@ -44,6 +44,8 @@ namespace AfmEst
     public bool ToolsTest;         // --toolstest：工具面板五个子标签端到端跑一遍
         public bool MdSampleTest;      // --mdsample：在对话区渲染一段含表格的示例，肉眼核对排版
         public string SearchDropPath;  // --searchdrop：模拟把文件拖到「搜索」标签，核对自动填词
+        public string MediaErrPath;    // --mediaerr：转一个文件并把失败原因（翻译后的）写出来
+        public string ConvBadPath;     // --convbad：在面板里转一个坏文件，把失败提示框留在屏幕上（截图用）
     public int AiTplIndex = -1;    // --ai-tpl <索引> [文件] [问题]：用模板提问一次
     public string AiTplFile;
     public string AiTplQuestion;
@@ -2197,6 +2199,45 @@ namespace AfmEst
             Close();
         }
 
+        // 在真实面板里转一个坏文件：失败提示框会留在屏幕上，用来核对新文案
+        void RunConvBadTest(string file)
+        {
+            ShowTab("tools");
+            Pump(700);
+            string info = _tools.SelfTestConvert(new List<string> { file }, "MP3");
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "convbad.txt"), "面板状态行: " + info, System.Text.Encoding.UTF8); } catch { }
+            Close();
+        }
+
+        // 转换失败诊断自检：真转一次，把失败原因与“抽样解码是否也失败”写出来
+        void RunMediaErrTest(string file)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("音视频转换失败诊断  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("源文件: " + file);
+            sb.AppendLine("大小: " + (File.Exists(file) ? Fmt.Size(new FileInfo(file).Length) : "不存在"));
+            sb.AppendLine("ffmpeg: " + (Media.Available ? Media.FfmpegPath : "未找到"));
+            sb.AppendLine();
+            string why;
+            bool dec = Media.CanDecode(file, out why);
+            sb.AppendLine("抽样解码前 2 秒: " + (dec ? "正常" : "失败"));
+            if (!dec) sb.AppendLine("  解码报错: " + (why ?? ""));
+            sb.AppendLine();
+            string outPath = Path.Combine(Path.GetTempPath(), "afm_mediaerr_" + Guid.NewGuid().ToString("N").Substring(0, 6) + ".mp3");
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            string err;
+            bool ok = Media.Convert(file, outPath, "MP3", "标准", "保持原始", Media.ProbeDuration(file), null, System.Threading.CancellationToken.None, out err);
+            sw.Stop();
+            sb.AppendLine("转 MP3: " + (ok ? "成功" : "失败") + "  用时 " + sw.ElapsedMilliseconds + " ms"
+                + (ok ? "  产物 " + Fmt.Size(new FileInfo(outPath).Length) : "")
+                + (ok && Media.LastTolerant ? "（走的是容错模式）" : ""));
+            if (!ok) sb.AppendLine("翻译后的原因: " + err);
+            try { if (File.Exists(outPath)) File.Delete(outPath); } catch { }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "mediaerr.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("转换失败诊断\n" + sb.ToString());
+            Close();
+        }
+
         // 拖文件到「搜索」标签的自检：走真实的拖放投递路径，核对目录/关键词是否被填上
         void RunSearchDropTest(string path)
         {
@@ -2900,6 +2941,8 @@ namespace AfmEst
                 if (ToolsTest) { RunToolsTest(); return; }
                 if (MdSampleTest) { RunMdSampleTest(); return; }
                 if (!string.IsNullOrEmpty(SearchDropPath)) { RunSearchDropTest(SearchDropPath); return; }
+                if (!string.IsNullOrEmpty(MediaErrPath)) { RunMediaErrTest(MediaErrPath); return; }
+                if (!string.IsNullOrEmpty(ConvBadPath)) { RunConvBadTest(ConvBadPath); return; }
                 if (AiTplIndex >= 0) { RunAiTemplateTest(AiTplIndex, AiTplFile, AiTplQuestion); return; }
                 if (!string.IsNullOrEmpty(AiUiQuestion)) { RunAiUiTest(AiUiQuestion); return; }
                 if (!string.IsNullOrEmpty(PasteTestPath)) { RunPasteTest(PasteTestPath); return; }
