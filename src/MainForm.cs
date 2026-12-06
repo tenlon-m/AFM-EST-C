@@ -81,6 +81,7 @@ namespace AfmEst
 
         StatusStrip _status;
         ToolStripStatusLabel _lblPath, _lblSel, _lblCpu, _lblMem, _lblDisk, _lblClock;
+        ToolStripLabel _lblTarget;      // 工具栏右侧“操作目标：左窗格 · 路径”
         ToolStrip _toolbar;
         Timer _timer, _previewTimer;
         string _pendingPreview;
@@ -574,13 +575,13 @@ namespace AfmEst
             tb.ImageScalingSize = new Size(18, 18);
             tb.Padding = new Padding(6, 2, 6, 2);
 
-            tb.Items.Add(ToolButton("\uE8C8", "复制", "复制 (Ctrl+C)", delegate { ActivePane.CopySelected(false); }));
-            tb.Items.Add(ToolButton("\uE8C6", "剪切", "剪切 (Ctrl+X)", delegate { ActivePane.CopySelected(true); }));
-            tb.Items.Add(ToolButton("\uE77F", "粘贴", "粘贴 (Ctrl+V)", delegate { ActivePane.Paste(); }));
-            tb.Items.Add(ToolButton("\uE74D", "删除", "删除 (Delete)", delegate { ActivePane.DeleteSelected(false); }));
+            tb.Items.Add(ToolButton("\uE8C8", "复制", "复制 (Ctrl+C)", delegate { ActivePane.CopySelected(false); }, true));
+            tb.Items.Add(ToolButton("\uE8C6", "剪切", "剪切 (Ctrl+X)", delegate { ActivePane.CopySelected(true); }, true));
+            tb.Items.Add(ToolButton("\uE77F", "粘贴", "粘贴 (Ctrl+V)", delegate { ActivePane.Paste(); }, true));
+            tb.Items.Add(ToolButton("\uE74D", "删除", "删除 (Delete)", delegate { ActivePane.DeleteSelected(false); }, true));
             tb.Items.Add(new ToolStripSeparator());
-            tb.Items.Add(ToolButton("\uE8F4", "新建", "新建文件夹 (Ctrl+Shift+N)", delegate { ActivePane.CreateFolder(); }));
-            tb.Items.Add(ToolButton("\uE8AC", "重命名", "重命名 (F2)", delegate { ActivePane.BeginRename(); }));
+            tb.Items.Add(ToolButton("\uE8F4", "新建", "新建文件夹 (Ctrl+Shift+N)", delegate { ActivePane.CreateFolder(); }, true));
+            tb.Items.Add(ToolButton("\uE8AC", "重命名", "重命名 (F2)", delegate { ActivePane.BeginRename(); }, true));
             tb.Items.Add(new ToolStripSeparator());
             tb.Items.Add(ToolButton("\uE7B8", "压缩", "压缩为 ZIP", delegate
             {
@@ -588,30 +589,43 @@ namespace AfmEst
                 if (p.Count == 0) { Msg.Info("请先选择文件。"); return; }
                 Dialogs.Compress(this, p.ToArray());
                 ActivePane.Refresh2();
-            }));
+            }, true));
             tb.Items.Add(ToolButton("\uE896", "解压", "解压到...", delegate
             {
                 var p = ActivePane.FocusedPath();
                 if (p == null || !FilePane.IsArchive(p)) { Msg.Info("请选择一个压缩文件。"); return; }
                 Dialogs.Extract(this, p);
                 ActivePane.Refresh2();
-            }));
+            }, true));
             tb.Items.Add(ToolButton("\uE9D9", "校验", "计算 MD5 / SHA", delegate
             {
                 var p = ActivePane.GetSelectedPaths();
                 if (p.Count == 0) { Msg.Info("请先选择文件。"); return; }
                 Dialogs.HashFiles(this, p.ToArray());
-            }));
+            }, true));
             tb.Items.Add(ToolButton("\uE8A5", "对比", "对比选中文件", delegate
             {
                 var paths = ActivePane.GetSelectedPaths();
                 ShowToolPanel(_tabDiff);
                 _diff.SetFiles(paths);
-            }));
+            }, true));
             tb.Items.Add(new ToolStripSeparator());
             tb.Items.Add(ToolButton("\uE8F1", "AI", "AI 对话与模型管理", delegate { OpenAiTab(); }));
             tb.Items.Add(ToolButton("\uE946", "系统", "系统信息", delegate { ShowToolPanel(_tabSystem); _system.Refresh(); }));
             tb.Items.Add(ToolButton("\uE713", "设置", "设置", delegate { using (var dlg = new SettingsDialog()) dlg.ShowDialog(this); }));
+
+            // 操作目标提示：明确写着“这套按钮现在作用在哪一侧窗格的哪个目录”
+            tb.Items.Add(new ToolStripSeparator());
+            _lblTarget = new ToolStripLabel("操作目标：—");
+            _lblTarget.AutoSize = true;
+            _lblTarget.Padding = new Padding(4, 0, 4, 0);
+            _lblTarget.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
+            _lblTarget.ForeColor = Theme.P.Accent;
+            _lblTarget.IsLink = true;
+            _lblTarget.LinkBehavior = LinkBehavior.HoverUnderline;
+            _lblTarget.ToolTipText = "上方工具栏和菜单里的文件操作都作用在当前窗格上；点这里可在左右窗格之间切换操作目标";
+            _lblTarget.Click += delegate { SwitchActivePane(); };
+            tb.Items.Add(_lblTarget);
 
             // 原来这里是个灰色只读标签，看起来像“禁用的按钮”；改成可点击入口
             var btnLocalAi = new ToolStripButton("本地 AI 文件助手");
@@ -689,6 +703,12 @@ namespace AfmEst
 
         ToolStripButton ToolButton(string glyph, string text, string tip, EventHandler handler)
         {
+            return ToolButton(glyph, text, tip, handler, false);
+        }
+
+        // paneOp=true 的按钮会在悬停提示里追加“作用在哪一侧窗格的哪个目录”
+        ToolStripButton ToolButton(string glyph, string text, string tip, EventHandler handler, bool paneOp)
+        {
             var b = new ToolStripButton();
             b.Text = text;
             b.Tag = glyph;
@@ -700,7 +720,59 @@ namespace AfmEst
             b.Padding = new Padding(2, 4, 2, 4);
             b.Margin = new Padding(1, 0, 1, 0);
             b.Click += handler;
+            if (paneOp)
+            {
+                b.AutoToolTip = false;          // 用自定义提示，才能把“作用在哪个窗格”写进去
+                _paneTipBase[b] = tip;
+                b.MouseHover += delegate { RefreshPaneTips(); };
+            }
             return b;
+        }
+
+        // 操作目标提示：工具栏右侧那行字 + 每个按钮的悬停提示，都跟着当前窗格走
+        readonly Dictionary<ToolStripButton, string> _paneTipBase = new Dictionary<ToolStripButton, string>();
+
+        void RefreshPaneTips()
+        {
+            if (ActivePane == null) return;
+            string side = ActivePane == LeftPane ? "左窗格" : "右窗格";
+            string path = ActivePane.CurrentPath == FilePane.ComputerPath ? "此电脑" : ActivePane.CurrentPath;
+            foreach (var kv in _paneTipBase)
+            {
+                try { kv.Key.ToolTipText = kv.Value + "\n→ 作用在" + side + "：" + path; } catch { }
+            }
+        }
+
+        void UpdateTargetHint()
+        {
+            if (_lblTarget == null || ActivePane == null) return;
+            string side = ActivePane == LeftPane ? "左窗格" : "右窗格";
+            string path = ActivePane.CurrentPath == FilePane.ComputerPath ? "此电脑" : ActivePane.CurrentPath;
+            int sel = 0;
+            try { sel = ActivePane.GetSelectedPaths().Count; } catch { }
+            string tail = sel > 0 ? "（已选 " + sel + " 项）" : (ActivePane.List != null ? "（共 " + ActivePane.List.Items.Count + " 项）" : "");
+            _lblTarget.Text = "操作目标：" + side + " · " + ShortPath(path) + tail;
+            _lblTarget.ToolTipText = "上方工具栏与菜单里的文件操作都作用在" + side + "。\n当前目录：" + path
+                + (sel > 0 ? "\n已选中 " + sel + " 项" : "")
+                + "\n点这行字可在左右窗格之间切换操作目标。";
+            RefreshPaneTips();
+        }
+
+        // 路径太长时中间省略，别把工具栏撑开
+        static string ShortPath(string path)
+        {
+            if (string.IsNullOrEmpty(path) || path.Length <= 42) return path;
+            return path.Substring(0, 18) + " … " + path.Substring(path.Length - 20);
+        }
+
+        // 点工具栏上的“操作目标”一行：在左右窗格间切换
+        void SwitchActivePane()
+        {
+            FilePane target = ActivePane == LeftPane ? RightPane : LeftPane;
+            if (target == null || !target.Visible) return;
+            target.Activate();
+            try { target.List.Focus(); } catch { }
+            UpdateStatus();
         }
 
         public static Image GlyphIcon(string glyph, int size)
@@ -1174,8 +1246,8 @@ namespace AfmEst
             menu.Font = Font;
             if (!isHeader)
             {
-                menu.Items.Add(MenuItem("在左窗格打开", "", delegate { LeftPane.Navigate(path); LeftPane.SetActive(true); RightPane.SetActive(false); }));
-                menu.Items.Add(MenuItem("在右窗格打开", "", delegate { RightPane.Navigate(path); RightPane.SetActive(true); LeftPane.SetActive(false); }));
+                menu.Items.Add(MenuItem("在左窗格打开", "", delegate { LeftPane.Navigate(path); LeftPane.Activate(); UpdateStatus(); }));
+                menu.Items.Add(MenuItem("在右窗格打开", "", delegate { RightPane.Navigate(path); RightPane.Activate(); UpdateStatus(); }));
                 menu.Items.Add(MenuItem("在新窗口打开", "", delegate
                 {
                     try
@@ -2838,6 +2910,7 @@ namespace AfmEst
                 if (!string.IsNullOrEmpty(RightStartPath) && Directory.Exists(RightStartPath)) RightPane.Navigate(RightStartPath);
                 LeftPane.SetActive(true);
                 RightPane.SetActive(false);
+                ActivePane = LeftPane;
                 // 左右窗格各自的列宽 / 列显隐 / 排序（互不影响）
                 LeftPane.ColumnVisibleState = AppConfig.VisibleLeft;
                 RightPane.ColumnVisibleState = AppConfig.VisibleRight;
@@ -3084,6 +3157,8 @@ namespace AfmEst
                 var b = item as ToolStripButton;
                 if (b != null && b.Text != null) b.Image = RebuildGlyph(b);
             }
+            if (_lblTarget != null) { _lblTarget.ForeColor = Theme.P.Accent; _lblTarget.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold); }
+            UpdateTargetHint();
             Invalidate(true);
         }
 
@@ -3107,6 +3182,7 @@ namespace AfmEst
                 _lblSel.Text = n + " 个项目";
             }
             _lblSel.ToolTipText = _lblSel.Text;
+            UpdateTargetHint();
         }
 
         void Tick()

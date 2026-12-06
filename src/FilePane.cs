@@ -58,6 +58,7 @@ namespace AfmEst
 
         public FileListView List;
         Panel _header;
+        ToolStripLabel _activeBadge;
         Panel _addrPanel;
         ComboBox _cbDrive;
         ComboBox _cbPath;
@@ -138,6 +139,15 @@ namespace AfmEst
             AddGroupItems();
 
             _nav.Items.AddRange(new ToolStripItem[] { _btnBack, _btnForward, _btnUp, btnRefresh, new ToolStripSeparator(), btnHome, btnComputer, new ToolStripSeparator(), _btnView, _btnGroup });
+
+            // 明确标出“这个窗格现在就是工具栏/菜单操作的目标”，免得看错窗格操作错文件
+            _activeBadge = new ToolStripLabel("◀ 当前操作窗格");
+            _activeBadge.Alignment = ToolStripItemAlignment.Right;
+            _activeBadge.ForeColor = Theme.P.Accent;
+            _activeBadge.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
+            _activeBadge.Visible = false;
+            _activeBadge.ToolTipText = "上方工具栏与菜单里的复制/粘贴/删除等操作作用在这个窗格";
+            _nav.Items.Add(_activeBadge);
             _nav.Enter += delegate { Activate(); };
 
             _addrPanel = new Panel { Dock = DockStyle.Top, Height = 32, Padding = new Padding(6, 3, 6, 3) };
@@ -319,7 +329,7 @@ namespace AfmEst
         public void ApplyTheme()
         {
             BackColor = Theme.P.Window;
-            _header.BackColor = _active ? Theme.P.Accent : Theme.P.Border;
+            if (_activeBadge != null) _activeBadge.ForeColor = Theme.P.Accent;
             _nav.BackColor = Theme.P.Toolbar;
             _nav.ForeColor = Theme.P.Text;
             _nav.Renderer = new FlatToolStripRenderer();
@@ -337,13 +347,21 @@ namespace AfmEst
             }
             List.BackColor = Theme.P.Surface;
             List.ForeColor = Theme.P.Text;
+            SetActive(_active);      // 放在最后：激活色/底色不能被主题默认值盖掉
         }
 
         public void SetActive(bool active)
         {
             _active = active;
             _header.BackColor = active ? Theme.P.Accent : Theme.P.Border;
-            _header.Height = active ? 3 : 2;
+            _header.Height = active ? 4 : 1;
+            if (_activeBadge != null)
+            {
+                _activeBadge.Visible = active;
+                _activeBadge.Text = _isLeft ? "◀ 当前操作窗格（左）" : "◀ 当前操作窗格（右）";
+            }
+            if (_addrPanel != null) _addrPanel.BackColor = active ? Theme.P.Toolbar : Theme.P.Window;
+            if (List != null) List.BackColor = active ? Theme.P.Surface : Theme.P.SurfaceAlt;
         }
 
         public void Activate()
