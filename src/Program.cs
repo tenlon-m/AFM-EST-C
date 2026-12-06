@@ -69,6 +69,7 @@ namespace AfmEst
                 if (args.Any(a => string.Equals(a, "--aihint", StringComparison.OrdinalIgnoreCase))) form.AiHintTest = true;
                 if (args.Any(a => string.Equals(a, "--toolstest", StringComparison.OrdinalIgnoreCase))) form.ToolsTest = true;
                 if (args.Any(a => string.Equals(a, "--mdsample", StringComparison.OrdinalIgnoreCase))) form.MdSampleTest = true;
+                if (args.Any(a => string.Equals(a, "--statustarget", StringComparison.OrdinalIgnoreCase))) form.StatusTargetTest = true;
                 for (int i = 0; i < args.Length - 1; i++)
                 {
                     if (string.Equals(args[i], "--helpshot", StringComparison.OrdinalIgnoreCase))

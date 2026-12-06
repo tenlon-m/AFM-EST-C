@@ -48,6 +48,7 @@ namespace AfmEst
         public string ConvBadPath;     // --convbad：在面板里转一个坏文件，把失败提示框留在屏幕上（截图用）
         public string HelpShotPath;    // --helpshot：把帮助窗口渲染成 png（核对排版/搜索）
         public string HelpShotKeyword; // 可选：帮助窗口里预先输入的关键字
+        public bool StatusTargetTest;  // --statustarget：验证状态栏“操作目标”显示与点击切换
     public int AiTplIndex = -1;    // --ai-tpl <索引> [文件] [问题]：用模板提问一次
     public string AiTplFile;
     public string AiTplQuestion;
@@ -83,7 +84,7 @@ namespace AfmEst
 
         StatusStrip _status;
         ToolStripStatusLabel _lblPath, _lblSel, _lblCpu, _lblMem, _lblDisk, _lblClock;
-        ToolStripLabel _lblTarget;      // 工具栏右侧“操作目标：左窗格 · 路径”
+        ToolStripStatusLabel _lblTarget;   // 状态栏最左“操作目标：左窗格 · 路径”，点击切换窗格
         ToolStrip _toolbar;
         Timer _timer, _previewTimer;
         string _pendingPreview;
@@ -621,19 +622,6 @@ namespace AfmEst
             tb.Items.Add(ToolButton("\uE946", "系统", "系统信息", delegate { ShowToolPanel(_tabSystem); _system.Refresh(); }));
             tb.Items.Add(ToolButton("\uE713", "设置", "设置", delegate { using (var dlg = new SettingsDialog()) dlg.ShowDialog(this); }));
 
-            // 操作目标提示：明确写着“这套按钮现在作用在哪一侧窗格的哪个目录”
-            tb.Items.Add(new ToolStripSeparator());
-            _lblTarget = new ToolStripLabel("操作目标：—");
-            _lblTarget.AutoSize = true;
-            _lblTarget.Padding = new Padding(4, 0, 4, 0);
-            _lblTarget.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
-            _lblTarget.ForeColor = Theme.P.Accent;
-            _lblTarget.IsLink = true;
-            _lblTarget.LinkBehavior = LinkBehavior.HoverUnderline;
-            _lblTarget.ToolTipText = "上方工具栏和菜单里的文件操作都作用在当前窗格上；点这里可在左右窗格之间切换操作目标";
-            _lblTarget.Click += delegate { SwitchActivePane(); };
-            tb.Items.Add(_lblTarget);
-
             // 原来这里是个灰色只读标签，看起来像“禁用的按钮”；改成可点击入口
             var btnLocalAi = new ToolStripButton("本地 AI 文件助手");
             btnLocalAi.ForeColor = Theme.P.Accent;
@@ -757,11 +745,15 @@ namespace AfmEst
             string path = ActivePane.CurrentPath == FilePane.ComputerPath ? "此电脑" : ActivePane.CurrentPath;
             int sel = 0;
             try { sel = ActivePane.GetSelectedPaths().Count; } catch { }
-            string tail = sel > 0 ? "（已选 " + sel + " 项）" : (ActivePane.List != null ? "（共 " + ActivePane.List.Items.Count + " 项）" : "");
-            _lblTarget.Text = "操作目标：" + side + " · " + ShortPath(path) + tail;
+            _lblTarget.Text = "操作目标：" + side + " · " + ShortPath(path) + "   ⇄";
             _lblTarget.ToolTipText = "上方工具栏与菜单里的文件操作都作用在" + side + "。\n当前目录：" + path
                 + (sel > 0 ? "\n已选中 " + sel + " 项" : "")
                 + "\n点这行字可在左右窗格之间切换操作目标。";
+            if (_lblTarget.IsLink)
+            {
+                // 切换窗格后文字会变长变短，状态栏自动重排
+                try { _lblTarget.Owner.Invalidate(); } catch { }
+            }
             RefreshPaneTips();
         }
 
@@ -807,10 +799,21 @@ namespace AfmEst
         {
             var s = new StatusStrip();
             s.SizingGrip = true;
-            _lblPath = new ToolStripStatusLabel("就绪");
+            // 操作目标放在状态栏最左：写着当前是哪个窗格、停在哪，点一下切换窗格
+            _lblTarget = new ToolStripStatusLabel("操作目标：—");
+            _lblTarget.AutoSize = true;
+            _lblTarget.IsLink = true;
+            _lblTarget.LinkBehavior = LinkBehavior.HoverUnderline;
+            _lblTarget.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
+            _lblTarget.ForeColor = Theme.P.Accent;
+            _lblTarget.Padding = new Padding(2, 0, 8, 0);
+            _lblTarget.ToolTipText = "上方工具栏和菜单里的文件操作都作用在这个窗格；点这行字可在左右窗格之间切换";
+            _lblTarget.Click += delegate { SwitchActivePane(); };
+            _lblPath = new ToolStripStatusLabel("");
             _lblPath.Spring = true;
             _lblPath.TextAlign = ContentAlignment.MiddleLeft;
             _lblPath.AutoSize = false;
+            _lblPath.BorderSides = ToolStripStatusLabelBorderSides.Left;
             _lblSel = new ToolStripStatusLabel("");
             _lblSel.BorderSides = ToolStripStatusLabelBorderSides.Left;
             // 自适应宽度：选中项合计大小变长后不再被截断
@@ -833,7 +836,7 @@ namespace AfmEst
             _lblClock.AutoSize = false;
             _lblClock.Width = 178;
             _lblClock.TextAlign = ContentAlignment.MiddleRight;
-            s.Items.AddRange(new ToolStripItem[] { _lblPath, _lblSel, _lblCpu, _lblMem, _lblDisk, _lblClock });
+            s.Items.AddRange(new ToolStripItem[] { _lblTarget, _lblPath, _lblSel, _lblCpu, _lblMem, _lblDisk, _lblClock });
             return s;
         }
 
@@ -2982,6 +2985,7 @@ namespace AfmEst
                 }
                 if (DiffPaths != null && DiffPaths.Count > 0) { ShowToolPanel(_tabDiff); _diff.SetFiles(DiffPaths); }
                 if (!string.IsNullOrEmpty(HelpShotPath)) RunHelpShot(HelpShotPath, HelpShotKeyword);
+                if (StatusTargetTest) RunStatusTargetTest();
                 if (!string.IsNullOrEmpty(AskText)) { ShowToolPanel(_tabAi); _ai.Ask(AskText); }
                 if (!string.IsNullOrEmpty(ToggleAfterShow))
                 {
@@ -3181,8 +3185,8 @@ namespace AfmEst
         // ------------------------------------------------------------ status & timers
         void UpdateStatus()
         {
-            string path = ActivePane.CurrentPath == FilePane.ComputerPath ? "此电脑" : ActivePane.CurrentPath;
-            _lblPath.Text = path;
+            // 路径改由最左的「操作目标」标签显示，这里把临时提示清掉，免得两处重复
+            _lblPath.Text = "";
             _lblSel.Text = ActivePane.SelectionSummary();
             if (string.IsNullOrEmpty(_lblSel.Text))
             {
@@ -3379,6 +3383,40 @@ namespace AfmEst
                 f.Close();
             }
             catch (Exception ex) { Log.Warn("帮助窗口渲染失败: " + ex.Message); }
+        }
+
+        void RunStatusTargetTest()
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                UpdateStatus();
+                string a = _lblTarget.Text;
+                string paneA = ActivePane == LeftPane ? "左窗格" : "右窗格";
+                bool visible = _lblTarget.Visible && _lblTarget.Owner != null;
+                // 等价于点一下状态栏那行字
+                SwitchActivePane();
+                Application.DoEvents();
+                string b = _lblTarget.Text;
+                string paneB = ActivePane == LeftPane ? "左窗格" : "右窗格";
+                SwitchActivePane();
+                Application.DoEvents();
+                string c = _lblTarget.Text;
+
+                sb.AppendLine("状态栏操作目标自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                sb.AppendLine("状态栏可见: " + visible + "，是否为链接: " + _lblTarget.IsLink);
+                sb.AppendLine("初始: " + a + "   （活动窗格 " + paneA + "）");
+                sb.AppendLine("点一次: " + b + "   （活动窗格 " + paneB + "）");
+                sb.AppendLine("再点一次: " + c);
+                bool ok = paneA != paneB && b.Contains(paneB == "左窗格" ? "左窗格" : "右窗格") && c.Contains(paneA);
+                sb.AppendLine(ok ? "[通过] 点击可在左右窗格之间切换，文字同步更新" : "[失败] 点击未切换或文字没更新");
+                File.WriteAllText(Path.Combine(AppPaths.DataDir, "statustarget.txt"), sb.ToString(), System.Text.Encoding.UTF8);
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("[异常] " + ex.Message);
+                try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "statustarget.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            }
         }
 
         void RevealPath(string path)
