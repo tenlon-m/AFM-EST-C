@@ -46,6 +46,8 @@ namespace AfmEst
         public string SearchDropPath;  // --searchdrop：模拟把文件拖到「搜索」标签，核对自动填词
         public string MediaErrPath;    // --mediaerr：转一个文件并把失败原因（翻译后的）写出来
         public string ConvBadPath;     // --convbad：在面板里转一个坏文件，把失败提示框留在屏幕上（截图用）
+        public string HelpShotPath;    // --helpshot：把帮助窗口渲染成 png（核对排版/搜索）
+        public string HelpShotKeyword; // 可选：帮助窗口里预先输入的关键字
     public int AiTplIndex = -1;    // --ai-tpl <索引> [文件] [问题]：用模板提问一次
     public string AiTplFile;
     public string AiTplQuestion;
@@ -547,7 +549,12 @@ namespace AfmEst
             sys.DropDownItems.Add(MenuItem("复制系统摘要", "", delegate { Shell.CopyText(_system.GetSummaryText()); }));
 
             var help = new ToolStripMenuItem("帮助(&H)");
-            help.DropDownItems.Add(MenuItem("操作说明", "F1", delegate { using (var dlg = new HelpForm()) dlg.ShowDialog(this); }));
+            var helpOpen = MenuItem("操作说明", "F1", delegate { using (var dlg = new HelpForm()) dlg.ShowDialog(this); });
+            help.DropDownItems.Add(helpOpen);
+            help.DropDownItems.Add(MenuItem("快捷键一览", "", delegate { using (var dlg = new HelpForm("快捷键")) dlg.ShowDialog(this); }));
+            help.DropDownItems.Add(MenuItem("常见问题", "", delegate { using (var dlg = new HelpForm("常见问题")) dlg.ShowDialog(this); }));
+            help.DropDownItems.Add(new ToolStripSeparator());
+            help.DropDownItems.Add(MenuItem("打开数据目录", "", delegate { Shell.Open(AppPaths.DataDir); }));
             help.DropDownItems.Add(MenuItem("关于", "", delegate { using (var dlg = new AboutForm()) dlg.ShowDialog(this); }));
 
             menu.Items.AddRange(new ToolStripItem[] { file, edit, view, tools, ai, sys, help });
@@ -2974,6 +2981,7 @@ namespace AfmEst
                     catch { }
                 }
                 if (DiffPaths != null && DiffPaths.Count > 0) { ShowToolPanel(_tabDiff); _diff.SetFiles(DiffPaths); }
+                if (!string.IsNullOrEmpty(HelpShotPath)) RunHelpShot(HelpShotPath, HelpShotKeyword);
                 if (!string.IsNullOrEmpty(AskText)) { ShowToolPanel(_tabAi); _ai.Ask(AskText); }
                 if (!string.IsNullOrEmpty(ToggleAfterShow))
                 {
@@ -3338,6 +3346,41 @@ namespace AfmEst
             _tools.AttachSelection(ActivePane.GetSelectedPaths(), ActivePane.CurrentPath);
         }
 
+        void RunHelpShot(string outPath, string keyword)
+        {
+            try
+            {
+                var f = new HelpForm();
+                f.StartPosition = FormStartPosition.Manual;
+                f.Location = new Point(20, 20);
+                f.TopMost = true;
+                f.Show();
+                f.Activate();
+                Application.DoEvents();
+                if (!string.IsNullOrEmpty(keyword)) { f.SetSearchForTest(keyword); Application.DoEvents(); }
+                System.Threading.Thread.Sleep(500);
+                Application.DoEvents();
+                // RichTextBox 是原生控件，DrawToBitmap 会截成空白，所以直接从屏幕取这块区域
+                var r = f.Bounds;
+                using (var bmp = new Bitmap(r.Width, r.Height))
+                {
+                    using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(r.Left, r.Top, 0, 0, new Size(r.Width, r.Height));
+                    bmp.Save(outPath, System.Drawing.Imaging.ImageFormat.Png);
+                }
+                // 顺便落一份纯文本，便于核对条目是否齐全
+                var txt = new System.Text.StringBuilder();
+                foreach (var sec in HelpForm.Sections)
+                {
+                    txt.AppendLine("==== " + sec[0]);
+                    txt.AppendLine(sec[1]);
+                }
+                try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "helptext.txt"), txt.ToString(), System.Text.Encoding.UTF8); } catch { }
+                Log.Info("帮助窗口已渲染：" + outPath + (string.IsNullOrEmpty(keyword) ? "" : "（关键字 " + keyword + "）"));
+                f.Close();
+            }
+            catch (Exception ex) { Log.Warn("帮助窗口渲染失败: " + ex.Message); }
+        }
+
         void RevealPath(string path)
         {
             if (string.IsNullOrEmpty(path)) return;
@@ -3362,6 +3405,13 @@ namespace AfmEst
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
+            // F1 在任何地方都打开操作说明（菜单里的 F1 只是提示，WinForms 会把 F1 当帮助键吞掉，这里显式处理）
+            if (keyData == Keys.F1 && !(ActiveControl is HelpForm))
+            {
+                Log.Info("[按键] F1 打开操作说明");
+                using (var dlg = new HelpForm()) dlg.ShowDialog(this);
+                return true;
+            }
             bool editing = ActiveControl is TextBoxBase || ActiveControl is ComboBox || (ActiveControl != null && ActiveControl.Parent is TextBoxBase);
             if (!editing)
             {

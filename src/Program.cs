@@ -71,6 +71,14 @@ namespace AfmEst
                 if (args.Any(a => string.Equals(a, "--mdsample", StringComparison.OrdinalIgnoreCase))) form.MdSampleTest = true;
                 for (int i = 0; i < args.Length - 1; i++)
                 {
+                    if (string.Equals(args[i], "--helpshot", StringComparison.OrdinalIgnoreCase))
+                    {
+                        form.HelpShotPath = args[i + 1];
+                        form.HelpShotKeyword = (i + 2 < args.Length && !args[i + 2].StartsWith("--")) ? args[i + 2] : null;
+                    }
+                }
+                for (int i = 0; i < args.Length - 1; i++)
+                {
                     if (string.Equals(args[i], "--tab", StringComparison.OrdinalIgnoreCase)) form.TabToShow = args[i + 1];
                     if (string.Equals(args[i], "--preview", StringComparison.OrdinalIgnoreCase)) form.PreviewPath = args[i + 1];
                     if (string.Equals(args[i], "--imgzoom", StringComparison.OrdinalIgnoreCase)) form.ImgZoomPath = args[i + 1];
