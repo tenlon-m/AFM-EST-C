@@ -187,6 +187,47 @@ namespace AfmEst
             if (Directory.Exists(path)) _dir.Text = path;
         }
 
+        // 把文件/文件夹拖到「搜索」标签：自动填目录 + 关键词，并直接开搜
+        public void UseDropped(List<string> paths, bool startNow)
+        {
+            if (paths == null || paths.Count == 0) return;
+            var files = paths.FindAll(x => File.Exists(x));
+            var dirs = paths.FindAll(x => Directory.Exists(x));
+
+            if (files.Count == 0 && dirs.Count > 0)
+            {
+                _dir.Text = dirs[0];
+                _name.Text = "";
+            }
+            else if (files.Count == 1)
+            {
+                string d = Path.GetDirectoryName(files[0]);
+                if (!string.IsNullOrEmpty(d)) _dir.Text = d;
+                _name.Text = Path.GetFileName(files[0]);
+            }
+            else
+            {
+                string d = Path.GetDirectoryName(files[0]);
+                if (!string.IsNullOrEmpty(d)) _dir.Text = d;
+                var exts = new List<string>();
+                foreach (string f in files)
+                {
+                    string e = Path.GetExtension(f);
+                    if (!string.IsNullOrEmpty(e) && !exts.Contains(e, StringComparer.OrdinalIgnoreCase)) exts.Add(e);
+                }
+                // 同一个扩展名就按 *.ext 搜整类，否则按第一个文件的关键词片段搜
+                _name.Text = exts.Count == 1 ? "*" + exts[0] : Path.GetFileNameWithoutExtension(files[0]);
+            }
+            _dir.Focus();
+            if (startNow && Directory.Exists(_dir.Text.Trim())) StartSearch();
+        }
+
+        // 自检用：把当前目录/关键词/状态/命中数摊平成文字
+        public string DumpState()
+        {
+            return "目录: " + _dir.Text + "\r\n名称包含: " + _name.Text + "\r\n状态: " + _status.Text + "\r\n命中: " + _list.Items.Count;
+        }
+
         void StartSearch()
         {
             if (_cts != null) { _cts.Cancel(); return; }

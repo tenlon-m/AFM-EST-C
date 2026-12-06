@@ -108,7 +108,7 @@ namespace AfmEst
                 using (var ofd = new OpenFileDialog { Multiselect = true, Filter = "所有文件 (*.*)|*.*" })
                 {
                     if (ofd.ShowDialog(this) != DialogResult.OK) return;
-                    AttachSelection(ofd.FileNames.ToList(), Path.GetDirectoryName(ofd.FileNames[0]));
+                    AttachSelection(ofd.FileNames.ToList(), Path.GetDirectoryName(ofd.FileNames[0]), true);
                 }
             };
             btnAddFolder.Click += delegate
@@ -126,18 +126,25 @@ namespace AfmEst
                     catch (Exception ex) { Log.Warn("扫描文件夹失败: " + ex.Message); }
                     if (found.Count == 0) { Msg.Info("这个文件夹（含子目录）里没有可转换的音视频文件。"); return; }
                     found.Sort(NaturalComparer.Instance);
-                    AttachSelection(found, fbd.SelectedPath);
+                    AttachSelection(found, fbd.SelectedPath, true);
                 }
             };
             btnRemove.Click += delegate
             {
                 foreach (ListViewItem it in _files.SelectedItems.Cast<ListViewItem>().ToList())
                 {
+                    // Tag 里的路径也要从去重表里去掉，否则移除后再加同一个文件会没反应
+                    _attached.Remove(Convert.ToString(it.Tag));
                     _files.Items.Remove(it);
                 }
                 RefreshPreviews();
             };
-            btnClear.Click += delegate { _files.Items.Clear(); RefreshPreviews(); };
+            btnClear.Click += delegate
+            {
+                _files.Items.Clear();
+                _attached.Clear();
+                RefreshPreviews();
+            };
             btnUp.Click += delegate { MoveSelected(-1); };
             btnDown.Click += delegate { MoveSelected(1); };
             _files.SelectedIndexChanged += delegate { RefreshPreviews(); };
@@ -684,23 +691,43 @@ namespace AfmEst
 
         readonly List<string> _attached = new List<string>();
 
+        void ForgetAttached(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            for (int i = _attached.Count - 1; i >= 0; i--)
+                if (string.Equals(_attached[i], path, StringComparison.OrdinalIgnoreCase)) _attached.RemoveAt(i);
+        }
+
         public void AttachSelection(List<string> paths, string currentDir)
         {
+            AttachSelection(paths, currentDir, false);
+        }
+
+        // explain=true 时，若一个都没加进去（全在列表里）就弹框说清楚；拖放时静默，只更新状态行
+        public void AttachSelection(List<string> paths, string currentDir, bool explain)
+        {
             if (paths == null) return;
+            int added = 0, dup = 0, missing = 0;
             foreach (string p in paths)
             {
-                if (!File.Exists(p)) continue;
-                if (_attached.Any(x => string.Equals(x, p, StringComparison.OrdinalIgnoreCase))) continue;
+                if (!File.Exists(p)) { missing++; continue; }
+                if (_attached.Any(x => string.Equals(x, p, StringComparison.OrdinalIgnoreCase))) { dup++; continue; }
                 _attached.Add(p);
                 var it = new ListViewItem(Path.GetFileName(p));
                 it.Tag = p;
                 it.SubItems.Add(Path.GetDirectoryName(p));
                 it.SubItems.Add(Fmt.Size(new FileInfo(p).Length));
                 _files.Items.Add(it);
+                added++;
             }
             if (string.IsNullOrEmpty(_iOutDir.Text) && !string.IsNullOrEmpty(currentDir)) _iOutDir.Text = "";
             RefreshPreviews();
-            if (StatusChanged != null) StatusChanged("已添加 " + _files.Items.Count + " 个待处理文件");
+            string msg = "已添加 " + added + " 个待处理文件";
+            if (dup > 0) msg += "（" + dup + " 个已在列表里，跳过）";
+            if (missing > 0) msg += "（" + missing + " 个路径无效，跳过）";
+            if (StatusChanged != null) StatusChanged(msg.Replace("已添加 0 个待处理文件", "没有新增文件：都在列表里了"));
+            if (added == 0 && dup > 0 && missing == 0 && explain)
+                Msg.Info("选中的文件已经在列表里了（列表共 " + _files.Items.Count + " 个）。\n\n想重新加一遍，先在列表里选中并点「移除」或「清空」。");
         }
 
         void MoveSelected(int delta)

@@ -718,6 +718,7 @@ namespace AfmEst
         public string AttachedLabel { get { return _lblFiles.Text; } }
         public string StatusText { get { return _status.Text; } }   // 自检用：面板状态行文字
         public int ChatScrollPosition { get { return _chat.ScrollPosition; } }   // 自检用：对话区滚动位置
+        public string ChatText { get { return _chat.Text; } }                    // 自检用：对话区纯文本
 
         void UpdateFileLabel()
         {
@@ -845,6 +846,18 @@ namespace AfmEst
 
             string question = userText.Length > 0 ? userText : tpl;
             if (userText.Length > 0 && tpl.Length > 0) question = tpl + "\n\n补充要求：" + userText;
+
+            // 模板和附件数量对不上时先说清楚，别指望模型自己发现
+            if (_cbTemplate.SelectedIndex == 2 && _files.Count < 2)
+            {
+                if (_files.Count == 0)
+                {
+                    Msg.Info("「对比文件」需要先在上下文里加至少 2 个文件（右上角「添加」）。");
+                    return;
+                }
+                if (!Msg.YesNo("「对比文件」一般要 2 个以上文件，现在只有 1 个：" + Path.GetFileName(_files[0])
+                    + "\n\n仍按单文件继续吗？")) return;
+            }
 
             // 图片附件：挑出图片，压成 data URI 后随消息发送（模型能看图，才谈得上“解读图片”）
             var imgPaths = new List<string>();
@@ -1084,6 +1097,19 @@ namespace AfmEst
             finally { _chat.EndBatch(); }
         }
 
+        // 自检用：把一段含标题/表格/分隔线的示例按“回复渲染”的同一套逻辑画出来
+        public void RenderMarkdownSample(string md)
+        {
+            _chat.ReadOnly = false;
+            _chat.Clear();
+            _chat.ReadOnly = true;
+            Append("（自检样例：这一屏是模型回复的排版效果）\r\n\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 9f), false);
+            _assistantStart = _chat.TextLength;
+            _chat.AppendSmooth(md, Theme.P.Text, new Font("Microsoft YaHei UI", 9.5f));
+            ReformatAssistant(md);
+            _chat.ResetScrollState();
+        }
+
         void ReformatAssistant(string text)
         {
             if (_assistantStart < 0) return;
@@ -1111,9 +1137,10 @@ namespace AfmEst
         void AppendMarkdown(string md)
         {
             bool inCode = false;
-            foreach (string raw in md.Replace("\r\n", "\n").Split('\n'))
+            var lines = md.Replace("\r\n", "\n").Split('\n');
+            for (int idx = 0; idx < lines.Length; idx++)
             {
-                string line = raw.TrimEnd();
+                string line = lines[idx].TrimEnd();
                 if (line.TrimStart().StartsWith("```"))
                 {
                     inCode = !inCode;
@@ -1129,6 +1156,15 @@ namespace AfmEst
                     Append(line.TrimStart('#').Trim() + "\r\n", Theme.P.Text, new Font("Microsoft YaHei UI", 10.5f, FontStyle.Bold), false);
                     continue;
                 }
+                // 表格：连续的 | a | b | 行整体按列对齐，别把竖线原样吐出来
+                if (IsTableRow(line))
+                {
+                    var block = new List<string>();
+                    while (idx < lines.Length && IsTableRow(lines[idx].TrimEnd())) { block.Add(lines[idx].Trim()); idx++; }
+                    idx--;
+                    AppendTable(block);
+                    continue;
+                }
                 string t = line.Trim();
                 // --- / *** / ___ 这种分隔线不要原样露出来，画一条细线代替
                 if (t.Length >= 3 && (t.All(ch => ch == '-') || t.All(ch => ch == '*') || t.All(ch => ch == '_')))
@@ -1138,6 +1174,75 @@ namespace AfmEst
                 }
                 AppendInline(line + "\r\n");
             }
+        }
+
+        static bool IsTableRow(string line)
+        {
+            string t = (line ?? "").Trim();
+            if (t.Length < 3 || !t.StartsWith("|")) return false;
+            return t.IndexOf('|', 1) > 0;
+        }
+
+        // |---|---| 这种对齐行
+        static bool IsTableSeparator(string line)
+        {
+            string t = (line ?? "").Trim().Trim('|');
+            if (t.Length == 0) return false;
+            foreach (string cell in t.Split('|'))
+            {
+                string c = cell.Trim();
+                if (c.Length == 0) return false;
+                foreach (char ch in c) if (ch != '-' && ch != ':') return false;
+            }
+            return true;
+        }
+
+        static List<string> TableCells(string line)
+        {
+            string t = (line ?? "").Trim();
+            if (t.StartsWith("|")) t = t.Substring(1);
+            if (t.EndsWith("|")) t = t.Substring(0, t.Length - 1);
+            var cells = new List<string>();
+            foreach (string c in t.Split('|')) cells.Add(c.Trim());
+            return cells;
+        }
+
+        void AppendTable(List<string> block)
+        {
+            if (block == null || block.Count == 0) return;
+            var rows = new List<List<string>>();
+            bool header = false;
+            for (int i = 0; i < block.Count; i++)
+            {
+                if (IsTableSeparator(block[i])) { if (i == 1) header = true; continue; }
+                rows.Add(TableCells(block[i]));
+            }
+            if (rows.Count == 0) return;
+
+            int cols = 0;
+            foreach (var r in rows) cols = Math.Max(cols, r.Count);
+            if (cols == 0) return;
+
+            // 制表位让各列在 RichTextBox 里对齐，长内容超出就自然折行
+            int width = Math.Max(240, _chat.ClientSize.Width - 36);
+            int step = Math.Max(64, width / cols);
+            var tabs = new int[cols];
+            for (int i = 0; i < cols; i++) tabs[i] = step * (i + 1);
+
+            var normal = new Font("Microsoft YaHei UI", 9.5f);
+            var bold = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Bold);
+            for (int r = 0; r < rows.Count; r++)
+            {
+                var cells = rows[r];
+                var sb = new System.Text.StringBuilder();
+                for (int c = 0; c < cols; c++)
+                {
+                    sb.Append(c < cells.Count ? cells[c] : "");
+                    sb.Append(c == cols - 1 ? "\r\n" : "\t");
+                }
+                _chat.AppendSmooth(sb.ToString(), header && r == 0 ? Theme.P.Text : Theme.P.Text, header && r == 0 ? bold : normal, tabs);
+            }
+            _chat.AppendSmooth("\r\n", Theme.P.Text, normal);
         }
 
         void AppendInline(string line)

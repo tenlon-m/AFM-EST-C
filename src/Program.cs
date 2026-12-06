@@ -68,6 +68,7 @@ namespace AfmEst
                 if (args.Any(a => string.Equals(a, "--navrefresh", StringComparison.OrdinalIgnoreCase))) form.NavRefreshTest = true;
                 if (args.Any(a => string.Equals(a, "--aihint", StringComparison.OrdinalIgnoreCase))) form.AiHintTest = true;
                 if (args.Any(a => string.Equals(a, "--toolstest", StringComparison.OrdinalIgnoreCase))) form.ToolsTest = true;
+                if (args.Any(a => string.Equals(a, "--mdsample", StringComparison.OrdinalIgnoreCase))) form.MdSampleTest = true;
                 for (int i = 0; i < args.Length - 1; i++)
                 {
                     if (string.Equals(args[i], "--tab", StringComparison.OrdinalIgnoreCase)) form.TabToShow = args[i + 1];
@@ -111,6 +112,7 @@ namespace AfmEst
                     if (string.Equals(args[i], "--audittest", StringComparison.OrdinalIgnoreCase)) form.AuditTestPath = args[i + 1];
                     if (string.Equals(args[i], "--left", StringComparison.OrdinalIgnoreCase)) form.LeftStartPath = args[i + 1];
                     if (string.Equals(args[i], "--right", StringComparison.OrdinalIgnoreCase)) form.RightStartPath = args[i + 1];
+                    if (string.Equals(args[i], "--searchdrop", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length) form.SearchDropPath = args[i + 1];
                     if (string.Equals(args[i], "--navmenu", StringComparison.OrdinalIgnoreCase)) form.NavMenuFor = args[i + 1];
                     if (string.Equals(args[i], "--crumbmenu", StringComparison.OrdinalIgnoreCase)) form.CrumbMenuPath = args[i + 1];
                     if (string.Equals(args[i], "--crumbshot", StringComparison.OrdinalIgnoreCase)) form.CrumbShotPath = args[i + 1];

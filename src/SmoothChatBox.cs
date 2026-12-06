@@ -82,6 +82,12 @@ namespace AfmEst
         /// <summary>整批追加一段带样式的文字；一批只重绘一次、只滚一次</summary>
         public void AppendSmooth(string text, Color color, Font font)
         {
+            AppendSmooth(text, color, font, null);
+        }
+
+        /// <summary>同上，附带制表位（渲染 Markdown 表格时用，让各列对齐）</summary>
+        public void AppendSmooth(string text, Color color, Font font, int[] tabs)
+        {
             if (string.IsNullOrEmpty(text)) return;
             bool wasBottom = IsAtBottom(4);
             SuspendRedraw();
@@ -90,6 +96,7 @@ namespace AfmEst
                 Select(TextLength, 0);
                 SelectionColor = color;
                 if (font != null) SelectionFont = font;
+                if (tabs != null && tabs.Length > 0) { try { SelectionTabs = tabs; } catch { } }
                 SelectedText = text;                 // 等价 AppendText，但不会触发整体重排闪烁
             }
             finally { ResumeRedraw(); }

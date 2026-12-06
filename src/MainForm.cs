@@ -42,6 +42,8 @@ namespace AfmEst
         public string AiImgPath;       // --ai-img <图片> [问题]：验证图片真的作为图像发给了模型
     public bool AiHintTest;        // --aihint：逐模型打印本机服务报告的真实图像能力与提示文案
     public bool ToolsTest;         // --toolstest：工具面板五个子标签端到端跑一遍
+        public bool MdSampleTest;      // --mdsample：在对话区渲染一段含表格的示例，肉眼核对排版
+        public string SearchDropPath;  // --searchdrop：模拟把文件拖到「搜索」标签，核对自动填词
     public int AiTplIndex = -1;    // --ai-tpl <索引> [文件] [问题]：用模板提问一次
     public string AiTplFile;
     public string AiTplQuestion;
@@ -2195,6 +2197,57 @@ namespace AfmEst
             Close();
         }
 
+        // 拖文件到「搜索」标签的自检：走真实的拖放投递路径，核对目录/关键词是否被填上
+        void RunSearchDropTest(string path)
+        {
+            ShowTab("search");
+            Pump(500);
+            string before = _search.DumpState();
+            OnPanelFilesDropped(_tabSearch, new string[] { path });
+            Pump(1800);
+            string after = _search.DumpState();
+            string report = "拖放到搜索标签自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
+                + "\r\n拖入: " + path + "\r\n\r\n投放前：\r\n" + before + "\r\n\r\n投放后：\r\n" + after + "\r\n\r\n"
+                + "判定: " + (after.Contains(Path.GetFileName(path)) ? "通过（关键词已带上）" : "未通过（关键词没变）");
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "searchdrop.txt"), report, System.Text.Encoding.UTF8); } catch { }
+            Log.Info("搜索拖放自检\n" + report);
+            Close();
+        }
+
+        // Markdown 表格/分隔线渲染自检：把示例画到对话区，肉眼核对列对齐
+        void RunMdSampleTest()
+        {
+            ShowTab("ai");
+            Pump(500);
+            string[] sample = new string[]
+            {
+                "## 对比结论",
+                "",
+                "| 项目 | 方案 A | 方案 B |",
+                "|---|---|---|",
+                "| 体积 | 490 KB | 12 MB |",
+                "| 依赖 | 无，单文件绿色运行 | 需额外运行时 |",
+                "| 启动速度 | 快 | 一般 |",
+                "",
+                "正文里的 **加粗** 和 `行内代码` 照常显示。",
+                "",
+                "---",
+                "",
+                "- 列表一：表格已按列对齐",
+                "- 列表二：不再出现竖线原文"
+            };
+            string md = string.Join("\n", sample);
+            _ai.RenderMarkdownSample(md);
+            Pump(300);
+            try
+            {
+                File.WriteAllText(Path.Combine(AppPaths.DataDir, "mdsample.txt"),
+                    "对话区渲染后的纯文本：\r\n\r\n" + _ai.ChatText, System.Text.Encoding.UTF8);
+            }
+            catch { }
+            Log.Info("Markdown 表格渲染样例已显示在对话区");
+        }
+
         // 视觉能力自检：逐个问本机服务，打印每个模型的真实能力与“读不了图时的提示文案”
         void RunAiHintTest()
         {
@@ -2641,7 +2694,8 @@ namespace AfmEst
             else if (page == _tabSearch)
             {
                 ShowToolPanel(_tabSearch);
-                _lblPath.Text = "搜索面板：可在右侧直接输入关键词";
+                _search.UseDropped(list, true);
+                _lblPath.Text = "搜索面板：已按拖入的文件填好目录与关键词";
             }
             else if (page == _tabSystem)
             {
@@ -2844,6 +2898,8 @@ namespace AfmEst
                 if (!string.IsNullOrEmpty(AiImgPath)) { RunAiImgTest(AiImgPath); return; }
             if (AiHintTest) { RunAiHintTest(); return; }
                 if (ToolsTest) { RunToolsTest(); return; }
+                if (MdSampleTest) { RunMdSampleTest(); return; }
+                if (!string.IsNullOrEmpty(SearchDropPath)) { RunSearchDropTest(SearchDropPath); return; }
                 if (AiTplIndex >= 0) { RunAiTemplateTest(AiTplIndex, AiTplFile, AiTplQuestion); return; }
                 if (!string.IsNullOrEmpty(AiUiQuestion)) { RunAiUiTest(AiUiQuestion); return; }
                 if (!string.IsNullOrEmpty(PasteTestPath)) { RunPasteTest(PasteTestPath); return; }
