@@ -158,11 +158,14 @@ namespace AfmEst
                     node = FindNodeByTag(probe);
                 }
             }
-            if (node == null || !node.IsExpanded) return;
+            if (node == null) return;
+            // 从没读过子目录、也不是展开状态：没有可刷新的内容
+            if (!node.IsExpanded && HasLoadingPlaceholder(node)) return;
             try
             {
-                FillDriveNode(node);
-                node.Expand();
+                bool wasExpanded = node.IsExpanded;
+                FillDriveNode(node);                       // 已读过的节点：收起时也重建，展开时不会看到旧内容
+                if (wasExpanded && node.Nodes.Count > 0) node.Expand();
                 SyncNavSelection();
             }
             catch (Exception ex) { Log.Warn("刷新导航节点失败: " + ex.Message); }
@@ -239,6 +242,12 @@ namespace AfmEst
             var navTree = _tree as NavTree;
             if (navTree != null) navTree.ButtonToggle = delegate (TreeNode n) { NavToggleNode(n); return true; };
             _tree.KeyDown += OnTreeKeyDown;
+            // 窗格里拖出来的文件夹/文件可以直接丢到导航树的某个文件夹上：松手后选“复制/移动”
+            _tree.AllowDrop = true;
+            _tree.DragEnter += OnNavDragOver;
+            _tree.DragOver += OnNavDragOver;
+            _tree.DragLeave += delegate { HighlightNavDrop(null); };
+            _tree.DragDrop += OnNavDrop;
             _tree.AfterSelect += delegate (object s, TreeViewEventArgs e)
             {
                 if (NavSyncDebug && e.Node != null) Log.Info("[导航选中变化] " + e.Node.Text + " → " + Convert.ToString(e.Node.Tag) + " · 动作 " + e.Action);
@@ -1335,6 +1344,221 @@ namespace AfmEst
             catch (Exception ex) { Log.Warn("刷新导航失败: " + ex.Message); }
         }
 
+        // ------------------------------------------------------------ 导航树接收拖放
+        TreeNode _navDropNode;
+
+        TreeNode NavNodeAtPoint(Point clientPt)
+        {
+            try { return _tree == null ? null : _tree.GetNodeAt(clientPt); } catch { return null; }
+        }
+
+        // 落点对应一个真实文件夹才算有效目标（“此电脑”、回收站、网络等不能放）
+        string NavDropTargetFolder(Point clientPt)
+        {
+            TreeNode n = NavNodeAtPoint(clientPt);
+            if (n == null) return null;
+            string tag = Convert.ToString(n.Tag);
+            if (string.IsNullOrEmpty(tag) || tag == FilePane.ComputerPath || ShellNamespace.IsShellPath(tag)) return null;
+            return Directory.Exists(tag) ? tag : null;
+        }
+
+        void HighlightNavDrop(TreeNode node)
+        {
+            if (ReferenceEquals(_navDropNode, node)) return;
+            if (_navDropNode != null)
+            {
+                try { _navDropNode.BackColor = Color.Empty; _navDropNode.ForeColor = _tree.ForeColor; } catch { }
+            }
+            _navDropNode = node;
+            if (node != null)
+            {
+                try { node.BackColor = Theme.P.Accent; node.ForeColor = Color.White; } catch { }
+            }
+        }
+
+        void OnNavDragOver(object sender, DragEventArgs e)
+        {
+            if (!e.Data.GetDataPresent(DataFormats.FileDrop)) { e.Effect = DragDropEffects.None; HighlightNavDrop(null); return; }
+            Point pt = _tree.PointToClient(new Point(e.X, e.Y));
+            bool ok = NavDropTargetFolder(pt) != null;
+            HighlightNavDrop(ok ? NavNodeAtPoint(pt) : null);
+            if (!ok) { e.Effect = DragDropEffects.None; return; }
+            // 和窗格内拖放一致：Shift = 移动，Ctrl / 不按修饰键 = 复制（不按修饰键时松手会先问一次）
+            e.Effect = (Control.ModifierKeys & Keys.Shift) == Keys.Shift ? DragDropEffects.Move : DragDropEffects.Copy;
+        }
+
+        void OnNavDrop(object sender, DragEventArgs e)
+        {
+            HighlightNavDrop(null);
+            if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
+            var files = e.Data.GetData(DataFormats.FileDrop) as string[];
+            if (files == null || files.Length == 0) return;
+            Point pt = _tree.PointToClient(new Point(e.X, e.Y));
+            string dest = NavDropTargetFolder(pt);
+            if (dest == null) { Msg.Warn("请拖到导航树里的文件夹上（“此电脑”、回收站、网络这些位置不能作为目标）。"); return; }
+            var pane = PaneForDrop(files);
+            if (pane == null) return;
+            bool shift = (Control.ModifierKeys & Keys.Shift) == Keys.Shift;
+            bool ctrl = (Control.ModifierKeys & Keys.Control) == Keys.Control;
+            if (shift) { pane.DropToFolder(files, dest, true); return; }
+            if (ctrl) { pane.DropToFolder(files, dest, false); return; }
+            pane.ShowDropChoiceAt(new Point(e.X, e.Y), files, dest);   // 不按修饰键：手动选复制还是移动
+        }
+
+        // 拖放来自哪个窗格（按源文件所在目录判断；判断不出来就用当前操作窗格）
+        FilePane PaneForDrop(string[] files)
+        {
+            try
+            {
+                string src = Path.GetDirectoryName(Path.GetFullPath(files[0].TrimEnd('\\')));
+                if (src != null)
+                {
+                    if (LeftPane != null && string.Equals(LeftPane.CurrentPath.TrimEnd('\\'), src.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) return LeftPane;
+                    if (RightPane != null && string.Equals(RightPane.CurrentPath.TrimEnd('\\'), src.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) return RightPane;
+                }
+            }
+            catch { }
+            return ActivePane ?? LeftPane;
+        }
+
+        // --navcheck <目录>：核对“操作后导航是否立刻刷新”与“横向滚动条是否居左”
+        public string NavCheckPath;
+
+        // --wrapbtn <文本文件>：核对预览工具栏“自动换行”按钮与记忆设置
+        public string WrapTestPath;
+
+        void RunWrapTest(string file)
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                sb.AppendLine("自动换行自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                sb.AppendLine("文件: " + file);
+                ShowToolPanel(_tabPreview);
+                _preview.ShowPath(file);
+                Pump(350);
+                sb.AppendLine("打开时（沿用记住的选择）: " + _preview.WrapStateText());
+                _preview.ToggleWrapForTest();      // 等价于点一下按钮
+                Pump(250);
+                sb.AppendLine("点一次后: " + _preview.WrapStateText());
+                string cfg = Path.Combine(AppPaths.DataDir, "config.json");
+                sb.AppendLine("配置已写入 previewWrap: " + (File.Exists(cfg) && File.ReadAllText(cfg).Contains("\"previewWrap\"")));
+                _preview.ToggleWrapForTest();      // 点回去，恢复原状态
+                Pump(250);
+                sb.AppendLine("再点一次（回到原状态）: " + _preview.WrapStateText());
+            }
+            catch (Exception ex) { sb.AppendLine("[异常] " + ex.Message); }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "wrapbtn.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+        }
+
+        // --navdrop <源文件或文件夹> <目标目录> [--navdropmove]：核对导航树拖放落点与落地逻辑
+        public string NavDropSource, NavDropTarget;
+        public bool NavDropMove;
+
+        void RunNavDropTest()
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                sb.AppendLine("导航拖放自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                sb.AppendLine("来源: " + NavDropSource);
+                sb.AppendLine("目标: " + NavDropTarget + (NavDropMove ? "（移动）" : "（复制）"));
+                sb.AppendLine("导航树允许拖放: " + _tree.AllowDrop);
+
+                // 1) 命中测试：目标目录的节点中心点能不能认出这是“文件夹落点”
+                TreeNode node = LocateInTree(NavDropTarget);
+                string hit = "(目标节点未找到)";
+                if (node != null)
+                {
+                    try { node.EnsureVisible(); } catch { }
+                    Pump(150);
+                    if (node.IsVisible)
+                    {
+                        Rectangle r = node.Bounds;
+                        Point pt = new Point(r.Left + 4, r.Top + r.Height / 2);
+                        string resolved = NavDropTargetFolder(pt);
+                        hit = (resolved != null && string.Equals(resolved.TrimEnd('\\'), NavDropTarget.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                            ? "命中正确" : "命中不对：" + (resolved ?? "空");
+                        sb.AppendLine("节点中心点命中: " + hit + "（点 " + pt.X + "," + pt.Y + "）");
+                    }
+                    else sb.AppendLine("节点中心点命中: 节点不在可视区，跳过");
+                }
+                else sb.AppendLine("节点中心点命中: " + hit);
+
+                // 2) 真正落地：走与“拖到节点上松手”同一条逻辑
+                string name = Path.GetFileName(NavDropSource.TrimEnd('\\'));
+                string destFile = Path.Combine(NavDropTarget, name);
+                bool existed = File.Exists(destFile) || Directory.Exists(destFile);
+                var pane = PaneForDrop(new[] { NavDropSource });
+                sb.AppendLine("归属窗格: " + (pane == null ? "(无)" : (pane == LeftPane ? "左窗格" : "右窗格") + " · " + pane.CurrentPath));
+                if (pane != null) pane.DropToFolder(new[] { NavDropSource }, NavDropTarget, NavDropMove);
+                Pump(400);
+                bool ok = File.Exists(destFile) || Directory.Exists(destFile);
+                sb.AppendLine((NavDropMove ? "移动" : "复制") + "结果: " + (ok ? "成功，目标里已有 " + name : "失败，目标里没有 " + name));
+                if (!ok && existed) sb.AppendLine("注意：目标原本就有同名项");
+            }
+            catch (Exception ex) { sb.AppendLine("[异常] " + ex.Message); }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "navdrop.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+        }
+
+        void RunNavCheck(string dir)
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                sb.AppendLine("导航自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+                sb.AppendLine("目录: " + dir);
+                LeftPane.Navigate(dir);
+                Pump(200);
+                SyncNavSelection();
+                Pump(500);
+                var nt = _tree as NavTree;
+                TreeNode node = FindNodeByTag(dir);
+                sb.AppendLine("导航节点: " + (node == null ? "(未找到)" : node.Text + "，展开=" + node.IsExpanded));
+                sb.AppendLine("横向滚动位置: " + (nt == null ? "?" : nt.HScrollPos().ToString()) + "（0 = 居左，显示根目录那层）");
+
+                string tmp = Path.Combine(dir, "navcheck_" + DateTime.Now.ToString("HHmmss"));
+                Directory.CreateDirectory(tmp);
+                try
+                {
+                    RefreshAllVisible();
+                    Pump(350);
+                    node = FindNodeByTag(dir);
+                    bool has = false;
+                    if (node != null) foreach (TreeNode c in node.Nodes)
+                            if (string.Equals(Convert.ToString(c.Tag), tmp, StringComparison.OrdinalIgnoreCase)) { has = true; break; }
+                    sb.AppendLine("新建子文件夹后导航里出现: " + (has ? "是" : "否") + "（" + Path.GetFileName(tmp) + "）");
+                    sb.AppendLine("刷新后横向滚动位置: " + (nt == null ? "?" : nt.HScrollPos().ToString()));
+                }
+                finally
+                {
+                    try { Directory.Delete(tmp, true); } catch { }
+                    try { RefreshAllVisible(); Pump(300); } catch { }
+                }
+
+                // 收起状态也要更新：折叠节点后再新建一个子文件夹，检查节点里是否是新内容
+                if (node != null && node.IsExpanded) { node.Collapse(); Pump(120); }
+                string tmp2 = Path.Combine(dir, "navcheck2_" + DateTime.Now.ToString("HHmmss"));
+                Directory.CreateDirectory(tmp2);
+                try
+                {
+                    RefreshAllVisible();
+                    Pump(350);
+                    bool has2 = false;
+                    if (node != null) foreach (TreeNode c in node.Nodes)
+                            if (string.Equals(Convert.ToString(c.Tag), tmp2, StringComparison.OrdinalIgnoreCase)) { has2 = true; break; }
+                    sb.AppendLine("收起状态下新建子文件夹: " + (has2 ? "节点内容已更新" : "节点仍是旧内容") + "（" + Path.GetFileName(tmp2) + "）");
+                }
+                finally
+                {
+                    try { Directory.Delete(tmp2, true); } catch { }
+                    try { RefreshAllVisible(); Pump(200); } catch { }
+                }
+            }
+            catch (Exception ex) { sb.AppendLine("[异常] " + ex.Message); }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "navcheck.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+        }
+
         // 导航栏“清空回收站”：二次确认后调用系统 API，并刷新正停在回收站的窗格
         void EmptyRecycleBinFromNav()
         {
@@ -1475,6 +1699,15 @@ namespace AfmEst
             try
             {
                 node.EnsureVisible();
+                // 系统在“保证节点可见”时会把横向滚动条也拨过去（深层目录就居中/偏右了）：
+                // 这里拨回最左，先看到根目录那一层，右侧展开结构由用户自己拖
+                var nt = _tree as NavTree;
+                if (nt != null)
+                {
+                    if (NavSyncDebug) Log.Info("[横向] 定位后滚动位置=" + nt.HScrollPos());
+                    nt.ScrollHorizontalToLeft();
+                    if (NavSyncDebug) Log.Info("[横向] 拨回最左后=" + nt.HScrollPos());
+                }
                 int clientH = _tree.ClientSize.Height;
                 Rectangle first = NavNodeRect(node);
                 // 已经在可视区中段就别再滚动，免得每次导航导航树都跳一下
@@ -2942,6 +3175,7 @@ namespace AfmEst
                 if (!string.IsNullOrEmpty(TabToShow)) ShowTab(TabToShow);
                 else if (!string.IsNullOrEmpty(AppConfig.LastTab)) ShowTab(AppConfig.LastTab);
                 if (!string.IsNullOrEmpty(PreviewPath)) { ShowToolPanel(_tabPreview); _preview.ShowPath(PreviewPath); }
+                if (!string.IsNullOrEmpty(WrapTestPath)) { RunWrapTest(WrapTestPath); }
                 if (!string.IsNullOrEmpty(ImgWheelPath))
                 {
                     ShowToolPanel(_tabPreview);
@@ -3012,6 +3246,8 @@ namespace AfmEst
                 if (!string.IsNullOrEmpty(XferSource) && !string.IsNullOrEmpty(XferDest))
                     FileTransfer.Run(this, new[] { XferSource }, XferDest, XferMove, XferAuto);
                 if (!string.IsNullOrEmpty(NavHoldPath)) { RunNavHoldTest(NavHoldPath); return; }
+                if (!string.IsNullOrEmpty(NavCheckPath)) { RunNavCheck(NavCheckPath); return; }
+                if (!string.IsNullOrEmpty(NavDropTarget)) { RunNavDropTest(); return; }
                 if (!string.IsNullOrEmpty(NavTestPath)) { RunNavTest(NavTestPath); return; }
                 if (!string.IsNullOrEmpty(VideoPreviewPath)) { RunVideoPreviewTest(VideoPreviewPath); return; }
                 if (!string.IsNullOrEmpty(VideoPlayPath)) { RunVideoPlayStay(VideoPlayPath); return; }

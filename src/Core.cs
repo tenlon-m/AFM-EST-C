@@ -317,6 +317,7 @@ namespace AfmEst
         public static bool RememberPath = true;
         public static bool ShowSystemPanel = false;
         public static bool NavVisible = true;
+        public static bool PreviewWrap = false;   // 预览文本/文档时是否自动换行（预览工具栏按钮记住这个选择）
         public static string LastTab = "preview";
         public static int SortColumn = 0;
         public static bool SortAsc = true;
@@ -369,6 +370,7 @@ namespace AfmEst
                 RememberPath = Json.Bool(Get(ui, "rememberPath"), RememberPath);
                 ShowSystemPanel = Json.Bool(Get(ui, "showSystemPanel"), ShowSystemPanel);
                 NavVisible = Json.Bool(Get(ui, "navVisible"), NavVisible);
+                PreviewWrap = Json.Bool(Get(ui, "previewWrap"), PreviewWrap);
                 LastTab = Json.Get(ui, "lastTab", LastTab);
                 SortColumn = Json.Int(Get(ui, "sortColumn"), SortColumn);
                 SortAsc = Json.Bool(Get(ui, "sortAsc"), SortAsc);
@@ -444,6 +446,7 @@ namespace AfmEst
                 ui["rememberPath"] = RememberPath;
                 ui["showSystemPanel"] = ShowSystemPanel;
                 ui["navVisible"] = NavVisible;
+                ui["previewWrap"] = PreviewWrap;
                 ui["lastTab"] = LastTab;
                 ui["sortColumn"] = SortColumn;
                 ui["sortAsc"] = SortAsc;

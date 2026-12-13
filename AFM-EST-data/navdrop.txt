@@ -1,0 +1,7 @@
+﻿导航拖放自检  2026-12-13 10:53:49
+来源: D:\MyApp\navdrop_src\样例.txt
+目标: D:\MyApp\navdrop_dst（复制）
+导航树允许拖放: True
+节点中心点命中: 命中正确（点 83,516）
+归属窗格: 左窗格 · D:\MyApp\navdrop_src
+复制结果: 成功，目标里已有 样例.txt

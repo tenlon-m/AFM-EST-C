@@ -90,6 +90,7 @@ namespace AfmEst
                 {
                     if (string.Equals(args[i], "--tab", StringComparison.OrdinalIgnoreCase)) form.TabToShow = args[i + 1];
                     if (string.Equals(args[i], "--preview", StringComparison.OrdinalIgnoreCase)) form.PreviewPath = args[i + 1];
+                    if (string.Equals(args[i], "--wrapbtn", StringComparison.OrdinalIgnoreCase)) form.WrapTestPath = args[i + 1];
                     if (string.Equals(args[i], "--imgzoom", StringComparison.OrdinalIgnoreCase)) form.ImgZoomPath = args[i + 1];
                     if (string.Equals(args[i], "--imgwheel", StringComparison.OrdinalIgnoreCase)) form.ImgWheelPath = args[i + 1];
                     if (string.Equals(args[i], "--select", StringComparison.OrdinalIgnoreCase)) form.SelectAfterShow = args[i + 1];
@@ -97,6 +98,13 @@ namespace AfmEst
                     if (string.Equals(args[i], "--filemenu", StringComparison.OrdinalIgnoreCase)) form.FileMenuPath = args[i + 1];
                     if (string.Equals(args[i], "--livesync", StringComparison.OrdinalIgnoreCase)) form.LiveSyncPath = args[i + 1];
                     if (string.Equals(args[i], "--navtest", StringComparison.OrdinalIgnoreCase)) form.NavTestPath = args[i + 1];
+                    if (string.Equals(args[i], "--navcheck", StringComparison.OrdinalIgnoreCase)) form.NavCheckPath = args[i + 1];
+                    if (string.Equals(args[i], "--navdrop", StringComparison.OrdinalIgnoreCase) && i + 2 < args.Length)
+                    {
+                        form.NavDropSource = args[i + 1];
+                        form.NavDropTarget = args[i + 2];
+                        form.NavDropMove = args.Any(a => string.Equals(a, "--navdropmove", StringComparison.OrdinalIgnoreCase));
+                    }
                     if (string.Equals(args[i], "--navhold", StringComparison.OrdinalIgnoreCase)) form.NavHoldPath = args[i + 1];
                     if (string.Equals(args[i], "--videopreview", StringComparison.OrdinalIgnoreCase)) form.VideoPreviewPath = args[i + 1];
                     if (string.Equals(args[i], "--videoplay", StringComparison.OrdinalIgnoreCase)) form.VideoPlayPath = args[i + 1];

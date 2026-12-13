@@ -95,6 +95,44 @@ namespace AfmEst
                 (IntPtr)(down ? 1 : 0), (IntPtr)(((p.Y & 0xFFFF) << 16) | (p.X & 0xFFFF)));
         }
 
+        // 横向滚动条当前的位置（自检用；0 = 最左）
+        [StructLayout(LayoutKind.Sequential)]
+        struct SCROLLINFO
+        {
+            public uint cbSize;
+            public uint fMask;
+            public int nMin;
+            public int nMax;
+            public uint nPage;
+            public int nPos;
+            public int nTrackPos;
+        }
+
+        [DllImport("user32.dll")]
+        static extern bool GetScrollInfo(IntPtr hWnd, int nBar, ref SCROLLINFO si);
+
+        public int HScrollPos()
+        {
+            try
+            {
+                if (Handle == IntPtr.Zero) return 0;
+                var si = new SCROLLINFO();
+                si.cbSize = (uint)Marshal.SizeOf(typeof(SCROLLINFO));
+                si.fMask = 0x17;                       // SIF_ALL
+                if (GetScrollInfo(Handle, 0 /*SB_HORZ*/, ref si)) return si.nPos;
+            }
+            catch { }
+            return 0;
+        }
+
+        // 把横向滚动条拨回最左：显示根目录那一层，右侧展开的结构由用户自己拖
+        public void ScrollHorizontalToLeft()
+        {
+            if (Handle == IntPtr.Zero) return;
+            for (int i = 0; i < 4 && HScrollPos() > 0; i++)
+                SendMessage(Handle, 0x0114 /*WM_HSCROLL*/, (IntPtr)6 /*SB_LEFT*/, IntPtr.Zero);
+        }
+
         // 命中“+”/“−”小方块时返回对应节点，否则返回 null
         TreeNode HitButton(int clientX, int clientY)
         {

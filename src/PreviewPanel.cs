@@ -136,6 +136,9 @@ namespace AfmEst
             _bar.Items.Add(new ToolStripSeparator());
             _bar.Items.Add(BarButton("\uE71E", "适应窗口", delegate { _zoomFit = true; ApplyImageMode(); }));
             _bar.Items.Add(BarButton("\uE8A3", "原始大小", delegate { _zoomFit = false; ApplyImageMode(); }));
+            _wrapBtn = BarTextButton("自动换行", "文本/文档预览是否自动换行（记住选择，下次预览生效）", delegate { ToggleWrap(); });
+            _wrapBtn.Checked = AppConfig.PreviewWrap;
+            _bar.Items.Add(_wrapBtn);
 
             _host = new Panel { Dock = DockStyle.Fill, BackColor = Theme.P.Surface, Padding = new Padding(1) };
 
@@ -156,6 +159,64 @@ namespace AfmEst
             b.Click += handler;
             return b;
         }
+
+        // 文字按钮（“自动换行”这类需要看得懂的功能不塞图标）
+        ToolStripButton BarTextButton(string text, string tip, EventHandler handler)
+        {
+            var b = new ToolStripButton();
+            b.Text = text;
+            b.Font = new Font("Microsoft YaHei UI", 9f);
+            b.ToolTipText = tip;
+            b.DisplayStyle = ToolStripItemDisplayStyle.Text;
+            b.AutoSize = true;
+            b.Padding = new Padding(4, 0, 4, 0);
+            b.CheckOnClick = false;      // 由程序统一改 Checked，避免点一下先翻一次
+            b.Checked = false;
+            b.Click += handler;
+            return b;
+        }
+
+        // 当前预览里可以换行的文本框（文本 / Word / PPT / 十六进制都算）
+        readonly List<RichTextBox> _wrapBoxes = new List<RichTextBox>();
+        ToolStripButton _wrapBtn;
+
+        // 新预览内容建好后登记文本框：按记住的选择先设好换行
+        void TrackWrapBox(RichTextBox rtb)
+        {
+            if (rtb == null) return;
+            try { rtb.WordWrap = AppConfig.PreviewWrap; } catch { }
+            _wrapBoxes.Add(rtb);
+            if (_wrapBtn != null) { _wrapBtn.Enabled = true; _wrapBtn.Checked = AppConfig.PreviewWrap; }
+        }
+
+        void ToggleWrap()
+        {
+            AppConfig.PreviewWrap = !AppConfig.PreviewWrap;
+            try { AppConfig.Save(); } catch { }
+            if (_wrapBtn != null) _wrapBtn.Checked = AppConfig.PreviewWrap;
+            foreach (var b in _wrapBoxes.ToArray())
+            {
+                try { if (b != null && !b.IsDisposed) b.WordWrap = AppConfig.PreviewWrap; } catch { }
+            }
+        }
+
+        // 自检用：当前“自动换行”按钮与文本框的状态
+        public string WrapStateText()
+        {
+            var sb = new StringBuilder();
+            sb.Append("按钮存在=").Append(_wrapBtn != null);
+            if (_wrapBtn != null) sb.Append("，可用=").Append(_wrapBtn.Enabled).Append("，按下=").Append(_wrapBtn.Checked).Append("，文字=").Append(_wrapBtn.Text);
+            sb.Append("，文本框 ").Append(_wrapBoxes.Count).Append(" 个");
+            foreach (var b in _wrapBoxes)
+            {
+                try { sb.Append("，WordWrap=").Append(b == null || b.IsDisposed ? "(已释放)" : b.WordWrap.ToString()); } catch { }
+            }
+            sb.Append("，配置 previewWrap=").Append(AppConfig.PreviewWrap);
+            return sb.ToString();
+        }
+
+        // 自检用：等价于点一下“自动换行”按钮
+        public void ToggleWrapForTest() { ToggleWrap(); }
 
         public void ApplyTheme()
         {
@@ -178,6 +239,8 @@ namespace AfmEst
             foreach (Control c in _host.Controls) c.Dispose();
             _host.Controls.Clear();
             _host.ResumeLayout();
+            _wrapBoxes.Clear();
+            if (_wrapBtn != null) { _wrapBtn.Enabled = false; _wrapBtn.Checked = AppConfig.PreviewWrap; }
             if (_image != null) { _image.Dispose(); _image = null; }
         }
 
@@ -400,6 +463,7 @@ namespace AfmEst
 
             _host.Controls.Add(rtb);
             _host.Controls.Add(bar);
+            TrackWrapBox(rtb);      // 文本框建好后按记住的选择设好换行
         }
 
         static string EncName(Encoding enc)
@@ -814,6 +878,7 @@ namespace AfmEst
                 ForeColor = Theme.P.Text,
                 Font = font
             };
+            TrackWrapBox(rtb);
             return rtb;
         }
 
@@ -1215,6 +1280,7 @@ namespace AfmEst
             var note = new Label { Dock = DockStyle.Bottom, Height = 22, Text = " 二进制预览（前 8 KB）", ForeColor = Theme.P.SubtleText };
             _host.Controls.Add(rtb);
             _host.Controls.Add(note);
+            TrackWrapBox(rtb);
         }
 
         public static void RenderMarkdown(RichTextBox rtb, string md)

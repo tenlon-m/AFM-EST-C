@@ -1733,7 +1733,7 @@ namespace AfmEst
                 if (f.IsDir) Directory.Move(f.FullPath, target);
                 else File.Move(f.FullPath, target);
                 Log.Info("重命名: " + f.FullPath + " -> " + target);
-                BeginInvoke(new Action(delegate { Refresh2(); SelectPath(target); }));
+                BeginInvoke(new Action(delegate { RefreshAndNotify(); SelectPath(target); }));
             }
             catch (Exception ex)
             {
@@ -1750,7 +1750,7 @@ namespace AfmEst
             {
                 string target = FsUtil.UniquePath(_path, "新建文件夹", true);
                 Directory.CreateDirectory(target);
-                Refresh2();
+                RefreshAndNotify();
                 SelectPath(target);
                 foreach (ListViewItem it in List.SelectedItems) { List.LabelEdit = true; _renaming = true; it.BeginEdit(); }
             }
@@ -1767,7 +1767,7 @@ namespace AfmEst
                 string target = Path.Combine(_path, FsUtil.SafeFileName(name));
                 if (File.Exists(target) || Directory.Exists(target)) { Msg.Warn("已存在同名文件。"); return; }
                 File.WriteAllText(target, "");
-                Refresh2();
+                RefreshAndNotify();
                 SelectPath(target);
             }
             catch (Exception ex) { Msg.Error(Msg.Friendly(ex, "新建文件")); }
@@ -1806,7 +1806,7 @@ namespace AfmEst
             if (StatusMessage != null) StatusMessage((move ? "正在移动到 " : "正在复制到 ") + destLabel + " …");
             FileOps.Transfer(this, sources.ToArray(), dest, move);
             if (move) { ClipboardFiles.Paths.Clear(); ClipboardFiles.Cut = false; }
-            Refresh2();
+            RefreshAndNotify();
             if (!string.Equals(dest, _path, StringComparison.OrdinalIgnoreCase)) SelectPath(dest);
         }
 
@@ -1833,7 +1833,7 @@ namespace AfmEst
                             FsUtil.DeletePermanent(paths);
                     }
                 }
-                Refresh2();
+                RefreshAndNotify();
             }
             catch (Exception ex) { Msg.Error(Msg.Friendly(ex, "删除")); }
         }
@@ -1936,6 +1936,39 @@ namespace AfmEst
             DoDrop(files, dest, effect == DragDropEffects.Move);
         }
 
+        // 导航树里把文件拖到某个文件夹后调用：复制/移动都走本程序同一套落地逻辑
+        public void DropToFolder(string[] files, string destFolder, bool move)
+        {
+            DoDrop(files, destFolder, move);
+        }
+
+        // 拖到导航节点上松手：在鼠标位置给一次“复制到 / 移动到”的选择（与窗格内拖放一致）
+        public void ShowDropChoiceAt(Point screenPoint, string[] files, string destFolder)
+        {
+            if (files == null || files.Length == 0) return;
+            if (string.IsNullOrEmpty(destFolder) || !Directory.Exists(destFolder)) return;
+            string label = "“" + Path.GetFileName(destFolder.TrimEnd('\\')) + "”";
+            var menu = new ContextMenuStrip();
+            menu.Items.Add(new ToolStripMenuItem("复制到" + label + "（默认）", null, delegate { DoDrop(files, destFolder, false); }));
+            menu.Items.Add(new ToolStripMenuItem("移动到" + label, null, delegate { DoDrop(files, destFolder, true); }));
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add(new ToolStripMenuItem("取消", null, delegate { }));
+            Theme.Apply(menu);
+            menu.Closed += delegate
+            {
+                var m = menu;
+                if (IsHandleCreated) BeginInvoke(new Action(delegate { try { m.Dispose(); } catch { } }));
+            };
+            menu.Show(screenPoint);
+        }
+
+        // 程序自己做完文件操作后：刷新列表并通知外部（导航树等）立刻同步
+        void RefreshAndNotify()
+        {
+            Refresh2();
+            if (DirectoryChanged != null) DirectoryChanged(this);
+        }
+
         void DoDrop(string[] files, string dest, bool move)
         {
             if (files == null || files.Length == 0) return;
@@ -1964,8 +1997,7 @@ namespace AfmEst
                     (string.Equals(destDir, Path.GetFullPath(_path).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)
                         ? "当前文件夹" : "“" + Path.GetFileName(destDir) + "”") + " …");
             FileOps.Transfer(this, sources, dest, move);
-            Refresh2();
-            if (DirectoryChanged != null) DirectoryChanged(this);
+            RefreshAndNotify();
         }
 
         // ------------------------------------------------------------ context menu
@@ -2188,7 +2220,7 @@ namespace AfmEst
                 string dest = dlg.SelectedPath;
                 if (string.IsNullOrEmpty(dest)) return;
                 FileOps.Transfer(FindForm(), items.Select(x => x.FullPath).ToArray(), dest, move);
-                Refresh2();
+                RefreshAndNotify();
             }
         }
 
