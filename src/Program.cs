@@ -99,6 +99,8 @@ namespace AfmEst
                     if (string.Equals(args[i], "--livesync", StringComparison.OrdinalIgnoreCase)) form.LiveSyncPath = args[i + 1];
                     if (string.Equals(args[i], "--navtest", StringComparison.OrdinalIgnoreCase)) form.NavTestPath = args[i + 1];
                     if (string.Equals(args[i], "--navcheck", StringComparison.OrdinalIgnoreCase)) form.NavCheckPath = args[i + 1];
+                    if (string.Equals(args[i], "--proptest", StringComparison.OrdinalIgnoreCase)) form.PropTestPath = args[i + 1];
+                    if (string.Equals(args[i], "--propopen", StringComparison.OrdinalIgnoreCase)) form.PropOpenPath = args[i + 1];
                     if (string.Equals(args[i], "--navdrop", StringComparison.OrdinalIgnoreCase) && i + 2 < args.Length)
                     {
                         form.NavDropSource = args[i + 1];

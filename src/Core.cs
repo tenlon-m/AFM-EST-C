@@ -742,9 +742,16 @@ namespace AfmEst
                 info.lpFile = path;
                 info.nShow = 1;
                 info.fMask = 0x0000000C; // INVOKEIDLIST | FLAG_NOUI
-                if (!ShellExecuteEx(ref info)) ShowProperties(path);
+                if (!ShellExecuteEx(ref info))
+                {
+                    // 退路：走 Shell.Application 的“属性”动词，别退化成“打开文件”
+                    if (!InvokeShellVerb(path, "属性")) InvokeShellVerb(path, "properties");
+                }
             }
-            catch { ShowProperties(path); }
+            catch
+            {
+                if (!InvokeShellVerb(path, "属性")) InvokeShellVerb(path, "properties");
+            }
         }
 
         [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential, CharSet = System.Runtime.InteropServices.CharSet.Unicode)]

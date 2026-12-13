@@ -1516,6 +1516,7 @@ namespace AfmEst
                 ShowKeyboardContextMenu();
             }
             else if (e.KeyCode == Keys.F4 || (e.Control && e.KeyCode == Keys.L)) { e.SuppressKeyPress = true; FocusAddress(); }
+            else if (e.Alt && e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; ShowPropertiesSelected(); }
             else if (e.Control && e.Shift && e.KeyCode == Keys.N) { e.SuppressKeyPress = true; CreateFolder(); }
             else if (e.Alt && e.KeyCode == Keys.Left) { e.SuppressKeyPress = true; GoBack(); }
             else if (e.Alt && e.KeyCode == Keys.Right) { e.SuppressKeyPress = true; GoForward(); }
@@ -1838,11 +1839,69 @@ namespace AfmEst
             catch (Exception ex) { Msg.Error(Msg.Friendly(ex, "删除")); }
         }
 
+        // 供诊断使用：按名称选中 / 清空选中 / 全选
+        public void SelectByNameForTest(string name)
+        {
+            foreach (ListViewItem it in List.Items)
+            {
+                var fi = it.Tag as FileItem;
+                if (fi != null && string.Equals(fi.Name, name, StringComparison.OrdinalIgnoreCase))
+                {
+                    it.Selected = true; it.Focused = true; it.EnsureVisible();
+                    return;
+                }
+            }
+        }
+
+        public void ClearSelectionForTest() { List.SelectedItems.Clear(); }
+
+        public void SelectAllForTest() { foreach (ListViewItem it in List.Items) it.Selected = true; }
+
         public void ShowPropertiesSelected()
         {
             var items = GetSelectedItems();
-            if (items.Count == 0) return;
-            Shell.ShowProperties(items[0].FullPath);
+            string target = PropertiesTargetPath(out bool multi);
+            if (!multi)
+            {
+                if (string.IsNullOrEmpty(target)) return;
+                Shell.NativeProperties(FindForm(), target);
+                return;
+            }
+            Msg.Info(BuildMultiPropertiesText());
+        }
+
+        // 属性该作用在谁身上：没选中＝当前文件夹，单选＝该项，多选＝空（用合计信息代替）
+        public string PropertiesTargetPath(out bool multi)
+        {
+            multi = false;
+            var items = GetSelectedItems();
+            if (items.Count == 0) return _path;
+            if (items.Count == 1) return items[0].FullPath;
+            multi = true;
+            return "";
+        }
+
+        public string BuildMultiPropertiesText()
+        {
+            var items = GetSelectedItems();
+            bool computing;
+            long total = SelectionTotal(out computing);
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("已选择 " + items.Count + " 项");
+            sb.AppendLine("合计大小：" + (computing ? "正在统计…" : Fmt.Size(total)));
+            string dir = "";
+            try { if (items.Count > 0) dir = Path.GetDirectoryName(items[0].FullPath.TrimEnd('\\')); } catch { }
+            sb.AppendLine("所在位置：" + dir);
+            int shown = 0;
+            foreach (var it in items)
+            {
+                if (shown >= 6) { sb.AppendLine("…（其余 " + (items.Count - shown) + " 项未列出）"); break; }
+                sb.AppendLine("  · " + it.Name);
+                shown++;
+            }
+            sb.AppendLine();
+            sb.AppendLine("提示：系统属性对话框只能显示单个对象，选中一项后按 Alt+Enter 可看完整属性。");
+            return sb.ToString();
         }
 
         // ------------------------------------------------------------ drag/drop
@@ -2176,7 +2235,7 @@ namespace AfmEst
                 locate.DropDownItems.Add("在此窗格中定位", null, delegate { RevealSelected(); });
                 locate.DropDownItems.Add("在资源管理器中显示", null, delegate { Shell.RevealInExplorer(items[0].FullPath); });
                 menu.Items.Add(locate);
-                AddMenuItem(menu, "属性", delegate { Shell.NativeProperties(FindForm(), items[0].FullPath); }, true, false, "Alt+Enter");
+                AddMenuItem(menu, "属性", delegate { ShowPropertiesSelected(); }, true, false, "Alt+Enter");
             }
             return menu;
         }

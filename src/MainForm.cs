@@ -1424,6 +1424,91 @@ namespace AfmEst
         // --navcheck <目录>：核对“操作后导航是否立刻刷新”与“横向滚动条是否居左”
         public string NavCheckPath;
 
+        // --propopen <路径>：真开一次系统属性表，确认窗口确实弹出来了（诊断用）
+        public string PropOpenPath;
+
+        // --proptest <文件或目录>：核对文件菜单“属性”作用到哪个对象
+        public string PropTestPath;
+
+        delegate bool EnumWinProc(IntPtr h, IntPtr l);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool EnumWindows(EnumWinProc cb, IntPtr l);
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h, System.Text.StringBuilder s, int n);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+
+        void RunPropOpenTest(string path)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("属性窗口实测  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("对象: " + path + "（存在=" + (File.Exists(path) || Directory.Exists(path)) + "）");
+            var found = new List<IntPtr>();
+            try
+            {
+                Shell.NativeProperties(this, path);
+                Pump(1800);
+                string name = Path.GetFileName(path.TrimEnd('\\'));
+                var cb = new EnumWinProc(delegate (IntPtr h, IntPtr l)
+                {
+                    if (!IsWindowVisible(h)) return true;
+                    var t = new System.Text.StringBuilder(512);
+                    GetWindowTextW(h, t, 512);
+                    string title = t.ToString();
+                    if (title.Length == 0) return true;
+                    if (title.IndexOf("属性", StringComparison.Ordinal) >= 0 || (name.Length > 0 && title.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0))
+                        found.Add(h);
+                    return true;
+                });
+                EnumWindows(cb, IntPtr.Zero);
+                sb.AppendLine("检测到相关窗口: " + found.Count + " 个");
+                foreach (IntPtr h in found)
+                {
+                    var t = new System.Text.StringBuilder(512);
+                    GetWindowTextW(h, t, 512);
+                    sb.AppendLine("  窗口标题: " + t.ToString());
+                }
+                foreach (IntPtr h in found) Native.SendMessage(h, 0x0010 /*WM_CLOSE*/, IntPtr.Zero, IntPtr.Zero);
+            }
+            catch (Exception ex) { sb.AppendLine("[异常] " + ex.Message); }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "propopen.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+        }
+
+        void RunPropTest(string path)
+        {
+            var sb = new System.Text.StringBuilder();
+            try
+            {
+                string dir = Directory.Exists(path) ? path : Path.GetDirectoryName(path);
+                LeftPane.Navigate(dir);
+                Pump(250);
+                string name = Path.GetFileName(path.TrimEnd('\\'));
+
+                // 1) 单选文件：应当作用在它自己身上
+                LeftPane.SelectByNameForTest(name);
+                Pump(120);
+                bool multi;
+                string t1 = LeftPane.PropertiesTargetPath(out multi);
+                sb.AppendLine("单选「" + name + "」→ 属性目标: " + t1 + "，多选模式=" + multi);
+
+                // 2) 不选任何东西：应当作用在当前文件夹
+                LeftPane.ClearSelectionForTest();
+                Pump(120);
+                string t2 = LeftPane.PropertiesTargetPath(out multi);
+                sb.AppendLine("无选中 → 属性目标: " + t2 + "，等于当前目录=" + string.Equals(t2, LeftPane.CurrentPath, StringComparison.OrdinalIgnoreCase));
+
+                // 3) 全选：走合计信息
+                LeftPane.SelectAllForTest();
+                Pump(120);
+                string t3 = LeftPane.PropertiesTargetPath(out multi);
+                sb.AppendLine("全选 → 多选模式=" + multi + "，目标路径为空=" + string.IsNullOrEmpty(t3));
+                string text = LeftPane.BuildMultiPropertiesText();
+                foreach (string line in text.Split('\n'))
+                    if (line.Trim().Length > 0) sb.AppendLine("    合计信息 | " + line.TrimEnd('\r'));
+                LeftPane.ClearSelectionForTest();
+            }
+            catch (Exception ex) { sb.AppendLine("[异常] " + ex.Message); }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "proptest.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("属性自检完成");
+        }
+
         // --wrapbtn <文本文件>：核对预览工具栏“自动换行”按钮与记忆设置
         public string WrapTestPath;
 
@@ -1692,6 +1777,8 @@ namespace AfmEst
             CenterTreeNode(hit);        // 树里确实没有更深的层（隐藏/无权限），停在最近的一层
         }
 
+        bool _navHScrollHomeDone;      // 启动后只把导航横向滚动条归左一次
+
         // 把选中的节点滚到导航栏竖直方向的中间，别贴在顶边或底边
         void CenterTreeNode(TreeNode node)
         {
@@ -1699,14 +1786,15 @@ namespace AfmEst
             try
             {
                 node.EnsureVisible();
-                // 系统在“保证节点可见”时会把横向滚动条也拨过去（深层目录就居中/偏右了）：
-                // 这里拨回最左，先看到根目录那一层，右侧展开结构由用户自己拖
+                // 系统在“保证节点可见”时会把横向滚动条也拨过去（深层目录就居中/偏右了）。
+                // 只在启动后第一次定位时拨回最左，先看到根目录那层；之后完全尊重用户自己拖的位置
                 var nt = _tree as NavTree;
-                if (nt != null)
+                if (nt != null && !_navHScrollHomeDone)
                 {
-                    if (NavSyncDebug) Log.Info("[横向] 定位后滚动位置=" + nt.HScrollPos());
+                    _navHScrollHomeDone = true;
+                    if (NavSyncDebug) Log.Info("[横向] 首次定位前滚动位置=" + nt.HScrollPos());
                     nt.ScrollHorizontalToLeft();
-                    if (NavSyncDebug) Log.Info("[横向] 拨回最左后=" + nt.HScrollPos());
+                    if (NavSyncDebug) Log.Info("[横向] 首次定位后已归左=" + nt.HScrollPos());
                 }
                 int clientH = _tree.ClientSize.Height;
                 Rectangle first = NavNodeRect(node);
@@ -3247,6 +3335,8 @@ namespace AfmEst
                     FileTransfer.Run(this, new[] { XferSource }, XferDest, XferMove, XferAuto);
                 if (!string.IsNullOrEmpty(NavHoldPath)) { RunNavHoldTest(NavHoldPath); return; }
                 if (!string.IsNullOrEmpty(NavCheckPath)) { RunNavCheck(NavCheckPath); return; }
+                if (!string.IsNullOrEmpty(PropTestPath)) { RunPropTest(PropTestPath); return; }
+                if (!string.IsNullOrEmpty(PropOpenPath)) { RunPropOpenTest(PropOpenPath); return; }
                 if (!string.IsNullOrEmpty(NavDropTarget)) { RunNavDropTest(); return; }
                 if (!string.IsNullOrEmpty(NavTestPath)) { RunNavTest(NavTestPath); return; }
                 if (!string.IsNullOrEmpty(VideoPreviewPath)) { RunVideoPreviewTest(VideoPreviewPath); return; }
