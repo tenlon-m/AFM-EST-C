@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.IO.Compression;
@@ -136,9 +137,16 @@ namespace AfmEst
             _bar.Items.Add(new ToolStripSeparator());
             _bar.Items.Add(BarButton("\uE71E", "适应窗口", delegate { _zoomFit = true; ApplyImageMode(); }));
             _bar.Items.Add(BarButton("\uE8A3", "原始大小", delegate { _zoomFit = false; ApplyImageMode(); }));
-            _wrapBtn = BarTextButton("自动换行", "文本/文档预览是否自动换行（记住选择，下次预览生效）", delegate { ToggleWrap(); });
-            _wrapBtn.Checked = AppConfig.PreviewWrap;
+            _wrapBtn = new ToolStripButton();
+            _wrapBtn.DisplayStyle = ToolStripItemDisplayStyle.Image;
+            _wrapBtn.AutoSize = false;
+            _wrapBtn.Width = 28;
+            _wrapBtn.Height = 24;
+            _wrapBtn.ImageScaling = ToolStripItemImageScaling.None;
+            _wrapBtn.ToolTipText = WrapTip(AppConfig.PreviewWrap);
+            _wrapBtn.Click += delegate { ToggleWrap(); };
             _bar.Items.Add(_wrapBtn);
+            UpdateWrapVisual();
 
             _host = new Panel { Dock = DockStyle.Fill, BackColor = Theme.P.Surface, Padding = new Padding(1) };
 
@@ -160,20 +168,63 @@ namespace AfmEst
             return b;
         }
 
-        // 文字按钮（“自动换行”这类需要看得懂的功能不塞图标）
-        ToolStripButton BarTextButton(string text, string tip, EventHandler handler)
+        // 「自动换行」图标：关＝灰色折行符号，开＝主题色圆角底 + 白色折行符号，一眼能分出按没按下
+        static string WrapTip(bool on)
         {
-            var b = new ToolStripButton();
-            b.Text = text;
-            b.Font = new Font("Microsoft YaHei UI", 9f);
-            b.ToolTipText = tip;
-            b.DisplayStyle = ToolStripItemDisplayStyle.Text;
-            b.AutoSize = true;
-            b.Padding = new Padding(4, 0, 4, 0);
-            b.CheckOnClick = false;      // 由程序统一改 Checked，避免点一下先翻一次
-            b.Checked = false;
-            b.Click += handler;
-            return b;
+            return on ? "自动换行：已开启（点击关闭，会记住选择）" : "自动换行：已关闭（点击开启，会记住选择）";
+        }
+
+        static Image MakeWrapIcon(bool on)
+        {
+            var bmp = new Bitmap(18, 18);
+            using (var g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.Clear(Color.Transparent);
+                if (on)
+                {
+                    using (var path = new GraphicsPath())
+                    {
+                        const int r = 4;
+                        path.AddArc(0, 0, r * 2, r * 2, 180, 90);
+                        path.AddArc(18 - r * 2, 0, r * 2, r * 2, 270, 90);
+                        path.AddArc(18 - r * 2, 18 - r * 2, r * 2, r * 2, 0, 90);
+                        path.AddArc(0, 18 - r * 2, r * 2, r * 2, 90, 90);
+                        path.CloseFigure();
+                        using (var bg = new SolidBrush(Theme.P.Accent)) g.FillPath(bg, path);
+                    }
+                }
+                Color c = on ? Color.White : Theme.P.SubtleText;
+                using (var pen = new Pen(c, 1.6f))
+                {
+                    pen.StartCap = LineCap.Round;
+                    pen.EndCap = LineCap.Round;
+                    pen.LineJoin = LineJoin.Round;
+                    g.DrawLine(pen, 3.4f, 4.4f, 14.6f, 4.4f);       // 第一行：整行到底
+                    g.DrawLine(pen, 3.4f, 8.2f, 12.0f, 8.2f);       // 第二行：写到右边界
+                    // 折行的钩子：右边界向下、再向左回到下一行
+                    g.DrawLine(pen, 12.0f, 8.2f, 14.4f, 8.2f);
+                    g.DrawLine(pen, 14.4f, 8.2f, 14.4f, 12.2f);
+                    g.DrawLine(pen, 14.4f, 12.2f, 10.0f, 12.2f);
+                    // 钩子末端的箭头（朝左）
+                    g.DrawLine(pen, 10.0f, 12.2f, 11.8f, 10.9f);
+                    g.DrawLine(pen, 10.0f, 12.2f, 11.8f, 13.5f);
+                    g.DrawLine(pen, 3.4f, 12.2f, 7.0f, 12.2f);      // 折下来的那一小行
+                }
+            }
+            return bmp;
+        }
+
+        // 按下/松开、换主题后刷新图标与提示
+        void UpdateWrapVisual()
+        {
+            if (_wrapBtn == null) return;
+            bool on = AppConfig.PreviewWrap;
+            _wrapBtn.Checked = on;
+            var prev = _wrapBtn.Image;
+            _wrapBtn.Image = MakeWrapIcon(on);
+            if (prev != null) prev.Dispose();
+            _wrapBtn.ToolTipText = WrapTip(on);
         }
 
         // 当前预览里可以换行的文本框（文本 / Word / PPT / 十六进制都算）
@@ -193,7 +244,7 @@ namespace AfmEst
         {
             AppConfig.PreviewWrap = !AppConfig.PreviewWrap;
             try { AppConfig.Save(); } catch { }
-            if (_wrapBtn != null) _wrapBtn.Checked = AppConfig.PreviewWrap;
+            UpdateWrapVisual();
             foreach (var b in _wrapBoxes.ToArray())
             {
                 try { if (b != null && !b.IsDisposed) b.WordWrap = AppConfig.PreviewWrap; } catch { }
@@ -205,7 +256,19 @@ namespace AfmEst
         {
             var sb = new StringBuilder();
             sb.Append("按钮存在=").Append(_wrapBtn != null);
-            if (_wrapBtn != null) sb.Append("，可用=").Append(_wrapBtn.Enabled).Append("，按下=").Append(_wrapBtn.Checked).Append("，文字=").Append(_wrapBtn.Text);
+            if (_wrapBtn != null)
+            {
+                sb.Append("，可用=").Append(_wrapBtn.Enabled)
+                  .Append("，按下=").Append(_wrapBtn.Checked)
+                  .Append("，图标宽=").Append(_wrapBtn.Image == null ? 0 : _wrapBtn.Image.Width)
+                  .Append("，提示=").Append(_wrapBtn.ToolTipText);
+                try
+                {
+                    var im = _wrapBtn.Image as Bitmap;
+                    if (im != null) sb.Append("，左上像素=").Append(im.GetPixel(2, 2).ToArgb().ToString("X8"));
+                }
+                catch { }
+            }
             sb.Append("，文本框 ").Append(_wrapBoxes.Count).Append(" 个");
             foreach (var b in _wrapBoxes)
             {
@@ -225,6 +288,7 @@ namespace AfmEst
             _bar.BackColor = Theme.P.Toolbar;
             _bar.Renderer = new FlatToolStripRenderer();
             _bar.ForeColor = Theme.P.Text;
+            UpdateWrapVisual();
             if (_path != null) ShowPath(_path);
         }
 
