@@ -27,6 +27,7 @@ namespace AfmEst
         public string Keyword;                            // 搜索用：文件名关键字
         public List<string> Pair = new List<string>();    // 对比用：左右两个路径
         public List<string> Hits = new List<string>();    // 搜索命中的文件（供窗格定位）
+        public bool AudioOnly;                            // 重复校验：只看音频
 
         static readonly string[] AudioTargets = { "MP3", "M4A", "AAC", "WAV", "FLAC", "OGG" };
         static readonly string[] VideoTargets = { "MP4", "MKV", "MOV", "AVI", "WEBM", "FLV" };
@@ -46,12 +47,13 @@ namespace AfmEst
             if (text.Length < 4) return null;
             string low = text.ToLowerInvariant();
 
-            string wZip, wHash, wConv, wFind, wDiff;
+            string wZip, wHash, wConv, wFind, wDiff, wDup;
             int kZip = IndexOfAny(low, new[] { "压缩", "打包" }, out wZip);
             int kHash = IndexOfAny(low, new[] { "md5", "sha256", "哈希", "校验值", "校验和" }, out wHash);
             int kConv = IndexOfAny(low, new[] { "转换", "转成", "转为", "转码", "导出为", "换个格式", "换成", "变成" }, out wConv);
             int kFind = IndexOfAny(low, new[] { "搜索", "搜一下", "搜出", "查找", "找一下", "找出", "列出", "找找" }, out wFind);
             int kDiff = IndexOfAny(low, new[] { "对比", "比较", "差异", "差别", "diff" }, out wDiff);
+            int kDup = IndexOfAny(low, new[] { "重复", "重名", "一个歌两份", "duplicate" }, out wDup);
 
             // 几个动作里取最靠前的那个；都没有就不是指令
             string kind = null; int kw = -1;
@@ -60,9 +62,12 @@ namespace AfmEst
             if (kZip >= 0 && (kw < 0 || kZip < kw)) { kw = kZip; kind = "zip"; }
             if (kFind >= 0 && (kw < 0 || kFind < kw)) { kw = kFind; kind = "search"; }
             if (kDiff >= 0 && (kw < 0 || kDiff < kw)) { kw = kDiff; kind = "diff"; }
+            // 「重复」优先级最高：写成“校验/列出 重复的歌曲”时不该被当成哈希或搜索
+            if (kDup >= 0) { kw = kDup; kind = "dup"; }
             if (kind == null) return null;
 
             var cmd = new AiCommand();
+            if (kind == "dup") return ParseDup(text, low, cmd, currentDir);
             if (kind == "search") return ParseSearch(text, low, cmd, currentDir);
             if (kind == "diff") return ParseDiff(text, low, cmd, currentDir);
             string path = null;
@@ -276,6 +281,42 @@ namespace AfmEst
             return cmd;
         }
 
+        // 「校验 D:\Music\雷鬼版 里重复的歌曲，并列出来」——按 大小 + 首尾指纹 找内容相同的文件
+        static AiCommand ParseDup(string text, string low, AiCommand cmd, string currentDir)
+        {
+            cmd.Kind = "dup";
+            string path = null; int at;
+            string cand = ExtractPath(text, out at);
+            if (!string.IsNullOrEmpty(cand)) { path = TrimPath(cand); cmd.DirFromPrompt = true; }
+            if (path == null && (low.Contains("当前") || low.Contains("此文件夹") || low.Contains("这个文件夹")
+                || low.Contains("当前目录") || low.Contains("当前窗格") || low.Contains("这里")))
+            { path = currentDir; cmd.DirFromPrompt = true; }
+
+            // 默认连子文件夹一起查（歌多半按专辑分子目录）；说“只看这一层/不含子文件夹”才只看本层
+            cmd.Recursive = true;
+            if (low.Contains("不含子") || low.Contains("不看子") || low.Contains("只要当前层") || low.Contains("只看这一层")
+                || low.Contains("不要子文件") || low.Contains("仅当前目录"))
+                cmd.Recursive = false;
+
+            // 只看音频还是看全部文件
+            cmd.AudioOnly = low.Contains("歌曲") || low.Contains("音乐") || low.Contains("音频") || low.Contains("歌");
+
+            if (path == null)
+            {
+                path = currentDir;
+                cmd.Note = "没写目录，按当前窗格目录查。";
+            }
+            if (path == null || (!Directory.Exists(path) && !File.Exists(path)))
+            {
+                cmd.Dir = path;
+                cmd.Kind = "bad";
+                cmd.Note = "没找到这个目录：" + (path ?? "(空)");
+                return cmd;
+            }
+            cmd.Dir = Directory.Exists(path) ? path : Path.GetDirectoryName(path);
+            return cmd;
+        }
+
         static string QuotedText(string text)
         {
             string[] pairs = { "“”", "\"\"", "「」", "‘’" };
@@ -396,6 +437,10 @@ namespace AfmEst
             }
             if (Kind == "diff")
                 return "对比 " + Pair[0] + "\r\n与 " + Pair[1] + "\r\n（" + (Directory.Exists(Pair[0]) ? "文件夹逐个文件比" : "两个文件逐行比") + "）";
+            if (Kind == "dup")
+                return "校验 " + Dir + " 里重复的" + (AudioOnly ? "歌曲" : "文件")
+                     + "（" + (Recursive ? "含子文件夹" : "只看这一层") + "）：先按文件大小分组，同大小的再算 首 512KB + 尾 512KB 内容指纹，"
+                     + "指纹相同的算重复；文件名相同但内容不同的也单独列一份。只读扫描，不会删任何文件。";
             if (Kind == "media")
                 return "把 " + Dir + " 里的 " + (Pattern == null ? "全部音视频" : what) + "（" + n + "）转成 " + Format
                      + "，输出到各自所在目录，文件名不变、只换扩展名 " + FormatExt() + "。";
@@ -429,6 +474,7 @@ namespace AfmEst
             if (Kind == "bad") return Note;
             if (Kind == "search") return RunSearch(owner);
             if (Kind == "diff") return RunDiff(owner);
+            if (Kind == "dup") return RunDup(owner);
             if (Files.Count == 0) return "这个目录里没有匹配的文件（" + Dir + (Pattern == null ? "" : " · " + Pattern) + "）。";
             if (Kind == "media") return RunMedia(owner);
             if (Kind == "image") return RunImage(owner);
@@ -446,6 +492,219 @@ namespace AfmEst
         }
 
         const int MaxHits = 3000;
+
+        // ---------------------------------------------------------------- 重复校验
+
+        // 同大小再比内容：首 512KB + 尾 512KB + 长度一起做 SHA-256
+        static string Fingerprint(string path)
+        {
+            using (var sha = System.Security.Cryptography.SHA256.Create())
+            using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1 << 16))
+            {
+                long len = fs.Length;
+                byte[] sizeBuf = BitConverter.GetBytes(len);
+                sha.TransformBlock(sizeBuf, 0, sizeBuf.Length, null, 0);
+                int chunk = (int)Math.Min(512 * 1024, len);
+                var buf = new byte[chunk];
+                int read = fs.Read(buf, 0, chunk);
+                if (read > 0) sha.TransformBlock(buf, 0, read, null, 0);
+                if (len > chunk)
+                {
+                    fs.Seek(-chunk, SeekOrigin.End);
+                    read = fs.Read(buf, 0, chunk);
+                    if (read > 0) sha.TransformBlock(buf, 0, read, null, 0);
+                }
+                sha.TransformFinalBlock(new byte[0], 0, 0);
+                return BitConverter.ToString(sha.Hash).Replace("-", "");
+            }
+        }
+
+        // 文件名归一：去掉 “(1)”“（副本）”“- 副本”“_1” 这类尾巴，用来认“同一首歌的不同版本”
+        static string NameKey(string path)
+        {
+            string n = Path.GetFileNameWithoutExtension(path).ToLowerInvariant().Trim();
+            // 全角括号/空格先统一，省得「（雷鬼版）」和「(雷鬼版)」被当成两首歌
+            n = n.Replace('（', '(').Replace('）', ')').Replace('【', '[').Replace('】', ']')
+                 .Replace('　', ' ').Replace('\t', ' ');
+            n = System.Text.RegularExpressions.Regex.Replace(n, @"\s*[\(\[]\s*(副本|复件|copy|副本\s*\d+|\d+)\s*[\)\]]\s*$", "");
+            n = System.Text.RegularExpressions.Regex.Replace(n, @"\s*[-_—－]\s*(副本|复件|copy)\s*$", "");
+            n = System.Text.RegularExpressions.Regex.Replace(n, @"\s*[-_—－]\s*\d{1,3}\s*$", "");
+            n = System.Text.RegularExpressions.Regex.Replace(n, @"\s*([\(\)\[\]])\s*", "$1");
+            n = System.Text.RegularExpressions.Regex.Replace(n, @"\s*[-_—－]\s*", "-");
+            n = System.Text.RegularExpressions.Regex.Replace(n, @"\s+", " ");
+            return n.Trim();
+        }
+
+        string RunDup(Control owner)
+        {
+            string what = AudioOnly ? "音频" : "文件";
+            var all = new List<string>();
+            var groups = new List<List<string>>();     // 内容相同的分组
+            var sameNameDiff = new List<List<string>>(); // 同名但内容不同
+            long totalBytes = 0;
+            int denied = 0, sizeGroups = 0;
+
+            var form = new TaskProgressForm("正在校验 " + Dir + " 里的重复" + (AudioOnly ? "歌曲" : "文件"));
+            form.Work = delegate (TaskProgressForm p)
+            {
+                var opt = Recursive ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly;
+                // 1) 收文件 + 按大小分组（大小不同的绝不可能是同一份内容）
+                var bySize = new Dictionary<long, List<string>>();
+                int seen = 0;
+                try
+                {
+                    foreach (string f in Directory.EnumerateFiles(Dir, "*", opt))
+                    {
+                        if (p.Cts.IsCancellationRequested) return;
+                        seen++;
+                        if (seen % 200 == 0) p.Report("已看 " + seen + " 个文件，候选 " + all.Count + " 个…", -1);
+                        string e = Path.GetExtension(f).ToLowerInvariant();
+                        if (AudioOnly && !AudioExts.Contains(e)) continue;
+                        FileInfo fi;
+                        try { fi = new FileInfo(f); } catch { continue; }
+                        if (fi.Length <= 0) continue;
+                        totalBytes += fi.Length;
+                        all.Add(f);
+                        List<string> l;
+                        if (!bySize.TryGetValue(fi.Length, out l)) { l = new List<string>(); bySize[fi.Length] = l; }
+                        l.Add(f);
+                    }
+                }
+                catch { denied++; }
+
+                // 2) 只对“同大小且不止一个”的组算指纹
+                var sizeCand = bySize.Where(kv => kv.Value.Count > 1).ToList();
+                sizeGroups = sizeCand.Count;
+                int done = 0;
+                foreach (var kv in sizeCand)
+                {
+                    if (p.Cts.IsCancellationRequested) return;
+                    done++;
+                    p.Report("比对第 " + done + " / " + sizeCand.Count + " 组（同大小 " + SizeText(kv.Key) + "）…",
+                             sizeCand.Count > 0 ? done * 100 / sizeCand.Count : -1);
+                    var byHash = new Dictionary<string, List<string>>();
+                    foreach (string f in kv.Value)
+                    {
+                        string h;
+                        try { h = Fingerprint(f); } catch { continue; }
+                        List<string> l;
+                        if (!byHash.TryGetValue(h, out l)) { l = new List<string>(); byHash[h] = l; }
+                        l.Add(f);
+                    }
+                    foreach (var g in byHash.Values) if (g.Count > 1) groups.Add(g);
+                }
+
+                // 3) 名字一样或只差“(1)/- 副本/_1”这类尾巴，但内容不同：多半是同曲不同版本
+                foreach (var byName in all.GroupBy(x => NameKey(x)))
+                {
+                    var list = byName.ToList();
+                    if (list.Count < 2) continue;
+                    var fp = new HashSet<string>();
+                    foreach (string f in list) { try { fp.Add(Fingerprint(f)); } catch { } }
+                    if (fp.Count > 1) sameNameDiff.Add(list);
+                }
+            };
+            form.Run(owner);
+
+            var sb = new StringBuilder();
+            sb.Append("扫描 ").Append(Dir).Append("：").Append(all.Count).Append(" 个").Append(what).Append("（")
+              .Append(Recursive ? "含子文件夹" : "只看这一层").Append("），共 ").Append(SizeText(totalBytes));
+            if (denied > 0) sb.Append("；").Append(denied).Append(" 处无权限已跳过");
+            sb.AppendLine();
+
+            long waste = 0;
+            foreach (var g in groups) { try { waste += new FileInfo(g[0]).Length * (g.Count - 1); } catch { } }
+            if (groups.Count == 0)
+            {
+                sb.Append("没发现内容重复的").Append(what).Append("（同大小再比首尾内容的组共 ").Append(sizeGroups).Append(" 个，均已排除）。");
+            }
+            else
+            {
+                sb.Append("发现 ").Append(groups.Count).Append(" 组重复，多占 ").Append(SizeText(waste)).Append("：");
+                var sorted = groups.OrderByDescending(g => { try { return new FileInfo(g[0]).Length * (g.Count - 1); } catch { return 0; } }).ToList();
+                int shown = 0;
+                foreach (var g in sorted)
+                {
+                    shown++;
+                    long one = 0; try { one = new FileInfo(g[0]).Length; } catch { }
+                    sb.Append("\r\n\r\n").Append("第 ").Append(shown).Append(" 组（").Append(g.Count).Append(" 个 · 每个 ")
+                      .Append(SizeText(one)).Append("）");
+                    if (shown <= 5)
+                        foreach (string f in g) sb.Append("\r\n  · ").Append(f);
+                    else if (shown == 6)
+                        sb.Append("\r\n  …（其余 ").Append(sorted.Count - 5).Append(" 组只在清单文件里列出）");
+                }
+            }
+
+            if (sameNameDiff.Count > 0)
+            {
+                sb.Append("\r\n\r\n同一首歌的多个版本 / 多种格式（名字一样或只差尾巴，内容不同，别当重复删）：")
+                  .Append(sameNameDiff.Count).Append(" 组");
+                int k = 0;
+                foreach (var g in sameNameDiff)
+                {
+                    k++;
+                    if (k > 5) { sb.Append("\r\n  …（其余 ").Append(sameNameDiff.Count - 5).Append(" 组见清单文件）"); break; }
+                    sb.Append("\r\n  · ").Append(Path.GetFileName(g[0]));
+                    foreach (string f in g)
+                    {
+                        long len = 0; try { len = new FileInfo(f).Length; } catch { }
+                        sb.Append("\r\n      ").Append(f).Append("   ").Append(SizeText(len));
+                    }
+                }
+            }
+
+            // 完整清单落盘，供你逐条核
+            try
+            {
+                string outFile = Path.Combine(AppPaths.DataDir, AudioOnly ? "重复歌曲.txt" : "重复文件.txt");
+                var full = new StringBuilder();
+                full.Append("重复校验 ").Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")).AppendLine();
+                full.Append("目录 ").Append(Dir).Append("（").Append(Recursive ? "含子文件夹" : "只看这一层").Append("）").AppendLine();
+                full.Append("扫描 ").Append(all.Count).Append(" 个").Append(what).Append("，共 ").Append(SizeText(totalBytes)).AppendLine();
+                full.Append("判定方式：同大小 + 首 512KB + 尾 512KB + 长度 的 SHA-256 一致").AppendLine();
+                full.Append("重复组 ").Append(groups.Count).Append(" 个，多占 ").Append(SizeText(waste)).AppendLine();
+                int i = 0;
+                foreach (var g in groups.OrderByDescending(g => { try { return new FileInfo(g[0]).Length * (g.Count - 1); } catch { return 0; } }))
+                {
+                    i++;
+                    full.AppendLine();
+                    full.Append("第 ").Append(i).Append(" 组（").Append(g.Count).Append(" 个）").AppendLine();
+                    foreach (string f in g) full.AppendLine("  " + f);
+                }
+                if (sameNameDiff.Count > 0)
+                {
+                    full.AppendLine();
+                    full.AppendLine("同一首歌的多个版本 / 多种格式（名字一样或只差尾巴，内容不同）：");
+                    foreach (var g in sameNameDiff)
+                    {
+                        full.AppendLine("  " + Path.GetFileName(g[0]));
+                        foreach (string f in g) full.AppendLine("      " + f);
+                    }
+                }
+                File.WriteAllText(outFile, full.ToString(), Encoding.UTF8);
+                sb.Append("\r\n\r\n完整清单：").Append(outFile);
+            }
+            catch { }
+
+            // 在左窗格定位第一组里的第一个文件，方便直接看/删
+            var main = owner != null ? owner.FindForm() as MainForm : null;
+            if (main != null)
+            {
+                string aim = groups.Count > 0 ? groups[0][0] : (sameNameDiff.Count > 0 ? sameNameDiff[0][0] : null);
+                if (aim != null)
+                {
+                    try
+                    {
+                        main.LocateInLeftPane(aim);
+                        sb.Append("\r\n已在左窗格定位：").Append(Path.GetFileName(aim));
+                    }
+                    catch { }
+                }
+            }
+            sb.Append("\r\n（只读扫描，没有删除任何文件；确认哪份不要了，用窗格里 Delete 或 Shift+Delete 删，回收站还能捞回来。）");
+            return sb.ToString();
+        }
 
         bool MatchName(string name)
         {

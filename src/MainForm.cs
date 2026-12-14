@@ -1430,6 +1430,40 @@ namespace AfmEst
         // --proptest <文件或目录>：核对文件菜单“属性”作用到哪个对象
         public string PropTestPath;
 
+        // --duptest <目录>：核对“校验某目录里重复歌曲并列出”这条指令能否被本机识别并跑出结果
+        public string DupTestPath;
+
+        void RunDupTest(string dir)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("重复校验自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            string[] texts =
+            {
+                "帮我校验" + dir + "中重复的歌曲，并列出来",
+                "帮我校验" + dir + "中重复的文件，并列出来"
+            };
+            bool oldSilent = Msg.Silent, oldAuto = TaskProgressForm.AutoRun;
+            try
+            {
+                foreach (string text in texts)
+                {
+                    sb.AppendLine();
+                    sb.AppendLine("输入: " + text);
+                    var cmd = AiCommand.Parse(text, dir, null);
+                    if (cmd == null) { sb.AppendLine("解析: null（这句会被转给模型，属于没接住）"); continue; }
+                    sb.AppendLine("解析: 类型=" + cmd.Kind + " · 目录=" + cmd.Dir + " · 含子文件夹=" + cmd.Recursive
+                                  + " · 只看音频=" + cmd.AudioOnly + " · 路径来自原话=" + cmd.DirFromPrompt);
+                    if (cmd.Kind == "bad") { sb.AppendLine("说明: " + cmd.Title()); continue; }
+                    Msg.Silent = true; TaskProgressForm.AutoRun = true;
+                    sb.AppendLine("------ 执行结果 ------");
+                    sb.AppendLine(cmd.Run(this));
+                }
+            }
+            catch (Exception ex) { sb.AppendLine("[异常] " + ex.Message); }
+            finally { Msg.Silent = oldSilent; TaskProgressForm.AutoRun = oldAuto; }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "duptest.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+        }
+
         delegate bool EnumWinProc(IntPtr h, IntPtr l);
         [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool EnumWindows(EnumWinProc cb, IntPtr l);
         [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h, System.Text.StringBuilder s, int n);
@@ -3336,6 +3370,7 @@ namespace AfmEst
                 if (!string.IsNullOrEmpty(NavHoldPath)) { RunNavHoldTest(NavHoldPath); return; }
                 if (!string.IsNullOrEmpty(NavCheckPath)) { RunNavCheck(NavCheckPath); return; }
                 if (!string.IsNullOrEmpty(PropTestPath)) { RunPropTest(PropTestPath); return; }
+                if (!string.IsNullOrEmpty(DupTestPath)) { RunDupTest(DupTestPath); return; }
                 if (!string.IsNullOrEmpty(PropOpenPath)) { RunPropOpenTest(PropOpenPath); return; }
                 if (!string.IsNullOrEmpty(NavDropTarget)) { RunNavDropTest(); return; }
                 if (!string.IsNullOrEmpty(NavTestPath)) { RunNavTest(NavTestPath); return; }

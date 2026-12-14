@@ -543,7 +543,7 @@ namespace AfmEst
             _btnStop = new Button { Text = "停止", Width = 72, Height = 30, Enabled = false, Anchor = AnchorStyles.Bottom | AnchorStyles.Right };
             _input = new TextBox { Multiline = true, ScrollBars = ScrollBars.Vertical, BorderStyle = BorderStyle.FixedSingle, Font = new Font("Microsoft YaHei UI", 9.5f), Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom };
             var tipInput = new ToolTip();
-            tipInput.SetToolTip(_input, "也可以直接写指令，让程序干活：\r\n· 把 D:\\Music\\落日微醺 里的 *.m4a 转成 MP3\r\n· 把当前文件夹的图片转成 PNG\r\n· 把当前文件夹里的视频压缩成 zip\r\n识别到操作会先说明清楚，确认后再执行。");
+            tipInput.SetToolTip(_input, "也可以直接写指令，让程序干活：\r\n· 校验 D:\\Music\\雷鬼版 里重复的歌曲，并列出来\r\n· 把 D:\\Music\\落日微醺 里的 *.m4a 转成 MP3\r\n· 把当前文件夹的图片转成 PNG\r\n· 把当前文件夹里的视频压缩成 zip\r\n识别到操作会先说明清楚，确认后再执行。");
 
             inputPanel.Controls.AddRange(new Control[] { _cbTemplate, _btnClearChat, _input, _btnSend, _btnStop });
             inputPanel.Resize += delegate
@@ -862,7 +862,7 @@ namespace AfmEst
             if (!string.IsNullOrEmpty(cmd.Note))
                 Append(cmd.Note + "\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 9f), true);
             if (cmd.Kind == "bad") return true;
-            if (cmd.Kind != "search" && cmd.Kind != "diff" && cmd.Files.Count == 0)
+            if (cmd.Kind != "search" && cmd.Kind != "diff" && cmd.Kind != "dup" && cmd.Files.Count == 0)
             {
                 Append("没找到匹配的文件，已停下（没有改动任何文件）。\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 9f), true);
                 return true;
