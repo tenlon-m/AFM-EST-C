@@ -9,48 +9,65 @@ namespace AfmEst
 {
     /// <summary>
     /// 数据目录（AFM-EST-data）的说明与清理。
-    /// 这里只放程序自己的配置、日志和自检产物，不含用户文件，删掉也不会丢任何东西。
+    /// 这里只放程序自己的配置、日志、自检输出和运行结果，不含任何用户文件。
+    /// 清理策略分三档：
+    ///   一等（永不自动删）：config.json 以及用户真正想要的运行结果（歌单、同名不同歌手、重复清单、统计、搜索结果）
+    ///   二等（过期删）：自检/诊断输出（各种 xxx.txt、截图 png），默认 3 天
+    ///   三等（随时删）：临时/备份文件、0 字节残留，默认 7 天
     /// </summary>
     public static class DataJanitor
     {
-        // 这些是“运行产物”，随时可删
-        static readonly string[] JunkPatterns =
+        // 永远保留：设置 + 用户要的结果
+        static readonly string[] KeepNames =
         {
-            "*.log", "*.txt", "*.tmp", "*.bak", "*.png", "*.jpg"
+            "config.json", "afm-est.log",
+            "搜索结果.txt", "重复歌曲.txt", "重复文件.txt", "同名不同歌手.txt", "歌单.txt", "文件类型统计.txt",
+            "对比报告.txt"
         };
 
-        // 这些是必须保留的
-        static readonly string[] KeepNames = { "config.json", "favorites.json", "history.json" };
+        static readonly string[] DiagExts = { ".txt", ".png", ".jpg", ".jpeg" };
+
+        static bool IsKeep(string name)
+        {
+            return KeepNames.Any(k => string.Equals(k, name, StringComparison.OrdinalIgnoreCase));
+        }
 
         public static string Describe()
         {
             var sb = new StringBuilder();
             sb.AppendLine("数据目录：" + AppPaths.DataDir);
+            sb.AppendLine("（只放程序自己的东西，你的文件一个都不在这里；整个目录删掉也只是丢设置，不会丢文件）");
             sb.AppendLine();
-            sb.AppendLine("它的作用（只放程序自己的东西，你的文件不在里面）：");
-            sb.AppendLine("  config.json        你的设置：窗格路径、主题、列宽、AI 模型、自动换行开关等");
-            sb.AppendLine("  *.log              运行日志，排查问题用");
-            sb.AppendLine("  *.txt              自检/诊断和运行产物：重复歌曲.txt、同名不同歌手.txt、歌单.txt、");
-            sb.AppendLine("                     文件类型统计.txt、搜索与对比结果等");
-            sb.AppendLine("  临时文件           导出/转换过程中的中间文件，正常结束后会自动删，异常中断可能残留");
-            sb.AppendLine();
-            long total = 0; int files = 0;
+            int cfgN = 0, resN = 0, diagN = 0, tmpN = 0; long cfgS = 0, resS = 0, diagS = 0, tmpS = 0;
+            var results = new List<string>();
             try
             {
                 foreach (string f in Directory.EnumerateFiles(AppPaths.DataDir, "*", SearchOption.TopDirectoryOnly))
                 {
-                    files++;
-                    try { total += new FileInfo(f).Length; } catch { }
+                    string name = Path.GetFileName(f);
+                    long len = 0; try { len = new FileInfo(f).Length; } catch { }
+                    if (string.Equals(name, "config.json", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(name, "afm-est.log", StringComparison.OrdinalIgnoreCase)) { cfgN++; cfgS += len; }
+                    else if (IsKeep(name)) { resN++; resS += len; results.Add(name); }
+                    else if (len == 0 || name.EndsWith(".tmp") || name.EndsWith(".bak")) { tmpN++; tmpS += len; }
+                    else { diagN++; diagS += len; }
                 }
             }
             catch { }
-            sb.AppendLine("现在占用：" + files + " 个文件，" + Fmt.Size(total) + "。");
+            sb.AppendLine("现在的内容：");
+            sb.AppendLine("  设置与日志　" + cfgN + " 个，" + Fmt.Size(cfgS) + "（config.json 存窗格路径、主题、列宽、AI 模型、换行开关；afm-est.log 存启动耗时与卡顿记录）");
+            sb.AppendLine("  运行结果　　" + resN + " 个，" + Fmt.Size(resS)
+                          + (results.Count == 0 ? "" : "（" + string.Join("、", results.ToArray()) + "）")
+                          + " 这类不会自动删，除非你手动清");
+            sb.AppendLine("  自检/诊断　　" + diagN + " 个，" + Fmt.Size(diagS) + "（各命令行开关留下的现场，超过 3 天自动删）");
+            sb.AppendLine("  临时/残留　　" + tmpN + " 个，" + Fmt.Size(tmpS) + "（超过 7 天或 0 字节的自动删）");
             return sb.ToString();
         }
 
         /// <summary>
-        /// 自动清理：启动时无声跑一次，只删“过期且一定没用”的东西。
-        /// 临时/备份文件超过 7 天、诊断产物超过 30 天就删；config.json、收藏、历史永远不动。
+        /// 自动清理：启动时无声跑一次。
+        /// 自检/诊断输出超过 3 天、临时与 0 字节残留超过 7 天就删；日志超过 2 MB 轮转一次。
+        /// config.json 和各类运行结果永远不动。
         /// </summary>
         public static void AutoClean()
         {
@@ -60,56 +77,65 @@ namespace AfmEst
                 DateTime now = DateTime.Now;
                 foreach (string f in Directory.EnumerateFiles(AppPaths.DataDir, "*", SearchOption.TopDirectoryOnly))
                 {
-                    string name = Path.GetFileName(f).ToLowerInvariant();
-                    if (KeepNames.Any(k => string.Equals(k, name, StringComparison.OrdinalIgnoreCase))) continue;
-                    bool temp = name.EndsWith(".tmp") || name.EndsWith(".bak");
-                    bool diag = name.EndsWith(".txt");
-                    bool shot = name.EndsWith(".png") || name.EndsWith(".jpg");
-                    if (!temp && !diag && !shot) continue;
-                    DateTime t;
-                    try { t = File.GetLastWriteTime(f); } catch { continue; }
+                    string name = Path.GetFileName(f);
+                    if (IsKeep(name)) continue;
+                    long len = 0; DateTime t;
+                    try { len = new FileInfo(f).Length; t = File.GetLastWriteTime(f); }
+                    catch { continue; }
+                    string ext = Path.GetExtension(f).ToLowerInvariant();
+                    bool tmp = len == 0 || ext == ".tmp" || ext == ".bak";
+                    bool diag = DiagExts.Contains(ext);
+                    if (!tmp && !diag) continue;                     // 不认识的东西一律不动
                     double days = (now - t).TotalDays;
-                    if (temp && days < 7) continue;
-                    if (diag && days < 30) continue;
-                    if (shot && days < 30) continue;
-                    try { long len = new FileInfo(f).Length; File.Delete(f); removed++; freed += len; } catch { }
+                    double limit = tmp ? 7 : 3;
+                    if (days < limit) continue;
+                    try { File.Delete(f); removed++; freed += len; } catch { }
                 }
+                RotateLog();
                 if (removed > 0) Log.Info("[数据] 自动清理 " + removed + " 个过期文件，释放 " + Fmt.Size(freed));
             }
             catch { }
         }
 
-        /// <summary>清理：删掉日志、诊断产物、临时文件；config.json 和收藏/历史都不动。</summary>
+        // 日志超过 2 MB 就另存一份 .1（只留一份旧的），避免日志无限长拖慢启动
+        static void RotateLog()
+        {
+            try
+            {
+                string log = AppPaths.LogFile;
+                if (string.IsNullOrEmpty(log) || !File.Exists(log)) return;
+                if (new FileInfo(log).Length < 2 * 1024 * 1024) return;
+                string bak = log + ".1";
+                if (File.Exists(bak)) File.Delete(bak);
+                File.Move(log, bak);
+            }
+            catch { }
+        }
+
+        /// <summary>手动清理：删掉全部自检/诊断输出、临时文件、残留空文件；设置与运行结果保留。</summary>
         public static string Clean(bool alsoShots)
         {
             var sb = new StringBuilder();
             int removed = 0; long freed = 0;
             var errors = new List<string>();
-            foreach (string pattern in JunkPatterns)
+            try
             {
-                IEnumerable<string> list;
-                try { list = Directory.EnumerateFiles(AppPaths.DataDir, pattern, SearchOption.TopDirectoryOnly); }
-                catch { continue; }
-                foreach (string f in list)
+                foreach (string f in Directory.EnumerateFiles(AppPaths.DataDir, "*", SearchOption.TopDirectoryOnly))
                 {
-                    string name = Path.GetFileName(f).ToLowerInvariant();
-                    if (KeepNames.Any(k => string.Equals(k, name, StringComparison.OrdinalIgnoreCase))) continue;
-                    // 保留最近一份日志，方便出问题还能看
-                    if (name.EndsWith(".log")) continue;
-                    try
-                    {
-                        long len = new FileInfo(f).Length;
-                        File.Delete(f);
-                        removed++; freed += len;
-                    }
-                    catch (Exception ex) { errors.Add(Path.GetFileName(f) + "：" + ex.Message); }
+                    string name = Path.GetFileName(f);
+                    if (IsKeep(name)) continue;
+                    string ext = Path.GetExtension(f).ToLowerInvariant();
+                    if (!(DiagExts.Contains(ext) || ext == ".tmp" || ext == ".bak" || ext == "")) continue;
+                    try { long len = new FileInfo(f).Length; File.Delete(f); removed++; freed += len; }
+                    catch (Exception ex) { errors.Add(name + "：" + ex.Message); }
                 }
             }
+            catch { }
             if (alsoShots)
             {
-                string shots = Path.Combine(AppPaths.ExeDir, "_shots");
                 try
                 {
+                    string shots = Path.Combine(AppPaths.ExeDir, "_shots");
                     if (Directory.Exists(shots))
                         foreach (string f in Directory.EnumerateFiles(shots, "*", SearchOption.AllDirectories))
                         {
@@ -121,10 +147,10 @@ namespace AfmEst
             sb.AppendLine("已清理 " + removed + " 个文件，释放 " + Fmt.Size(freed) + "。");
             if (errors.Count > 0)
             {
-                sb.AppendLine("有 " + errors.Count + " 个没删掉：");
+                sb.AppendLine("有 " + errors.Count + " 个没删掉（多半被占用）：");
                 foreach (string e in errors.Take(5)) sb.AppendLine("  " + e);
             }
-            sb.AppendLine("设置文件 config.json 与收藏、历史记录都保留了。");
+            sb.AppendLine("设置（config.json）、日志和各类运行结果（歌单、同名不同歌手、重复清单、文件类型统计、搜索结果）都保留了。");
             try { Log.Info("[数据] " + sb.ToString().Replace("\r\n", " ")); } catch { }
             return sb.ToString();
         }
@@ -133,13 +159,13 @@ namespace AfmEst
         public static void ShowDialog(IWin32Window owner)
         {
             string info = Describe();
-            if (!Msg.YesNo(info + "\r\n要现在清理日志、诊断产物和临时文件吗？（不影响任何用户文件）"))
+            if (!Msg.YesNo(info + "\r\n现在清理自检/诊断输出和临时文件吗？（不影响设置、运行结果和任何用户文件）"))
             {
                 Msg.Info(info);
                 return;
             }
             string result = Clean(false);
-            Msg.Info(info + "\r\n" + result);
+            Msg.Info(info + "\r\n" + result + "\r\n" + Describe());
         }
     }
 }

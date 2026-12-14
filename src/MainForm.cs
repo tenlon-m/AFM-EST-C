@@ -1449,6 +1449,24 @@ namespace AfmEst
         // --proptest <文件或目录>：核对文件菜单“属性”作用到哪个对象
         public string PropTestPath;
 
+        // --dataclean：核对数据目录清理策略（会真的清理一次，并打印前后对照）
+        public bool DataCleanTest;
+
+        void RunDataCleanTest()
+        {
+          string report = Path.Combine(AppPaths.DataDir, "dataclean_out.txt");
+          try
+          {
+              File.WriteAllText(report, "==== 清理前 ====\r\n" + DataJanitor.Describe(), System.Text.Encoding.UTF8);
+              Log.Info("[数据] 清理前状态已写入");
+              File.AppendAllText(report, "\r\n==== 清理 ====\r\n" + DataJanitor.Clean(false), System.Text.Encoding.UTF8);
+              Log.Info("[数据] 清理完成，准备统计后状态");
+              File.AppendAllText(report, "\r\n==== 清理后 ====\r\n" + DataJanitor.Describe(), System.Text.Encoding.UTF8);
+              Log.Info("[数据] 清理自检全部完成");
+          }
+          catch (Exception ex) { Log.Info("[数据] 清理自检失败：" + ex.GetType().Name + " " + ex.Message); }
+        }
+
         // --aiplan "句子"：核对“模型把一句话翻成本机操作”的效果
         public string AiPlanText;
 
@@ -3390,10 +3408,14 @@ namespace AfmEst
                 if (!string.IsNullOrEmpty(CrumbMenuPath)) LeftPane.CrumbMenuDemo(CrumbMenuPath, CrumbShotPath);
                 if (!string.IsNullOrEmpty(CrumbEditShot)) LeftPane.CrumbEditDemo(CrumbEditShot);
                 _preview.ShowPath(null);
+                Log.Info("[启动] 预览复位 " + sw.ElapsedMilliseconds + " ms"); sw.Restart();
                 _ai.ReloadModelList();
+                Log.Info("[启动] AI面板 " + sw.ElapsedMilliseconds + " ms"); sw.Restart();
                 _system.Refresh();
+                Log.Info("[启动] 系统信息 " + sw.ElapsedMilliseconds + " ms"); sw.Restart();
                 if (!string.IsNullOrEmpty(TabToShow)) ShowTab(TabToShow);
                 else if (!string.IsNullOrEmpty(AppConfig.LastTab)) ShowTab(AppConfig.LastTab);
+                Log.Info("[启动] 工具面板 " + sw.ElapsedMilliseconds + " ms"); sw.Restart();
                 if (!string.IsNullOrEmpty(PreviewPath)) { ShowToolPanel(_tabPreview); _preview.ShowPath(PreviewPath); }
                 if (!string.IsNullOrEmpty(WrapTestPath)) { RunWrapTest(WrapTestPath); }
                 if (!string.IsNullOrEmpty(ImgWheelPath))
@@ -3471,6 +3493,7 @@ namespace AfmEst
                 if (!string.IsNullOrEmpty(DupTestPath)) { RunDupTest(DupTestPath); return; }
                 if (!string.IsNullOrEmpty(SongsTestPath)) { RunSongsTest(SongsTestPath); return; }
                 if (!string.IsNullOrEmpty(AiPlanText)) { RunAiPlanTest(AiPlanText); return; }
+                if (DataCleanTest) { RunDataCleanTest(); return; }
                 if (!string.IsNullOrEmpty(PropOpenPath)) { RunPropOpenTest(PropOpenPath); return; }
                 if (!string.IsNullOrEmpty(NavDropTarget)) { RunNavDropTest(); return; }
                 if (!string.IsNullOrEmpty(NavTestPath)) { RunNavTest(NavTestPath); return; }

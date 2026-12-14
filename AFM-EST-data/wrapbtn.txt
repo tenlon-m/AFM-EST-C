@@ -1,6 +1,0 @@
-﻿自动换行自检  2026-12-13 11:05:00
-文件: D:\MyApp\测试文件\test1.txt
-打开时（沿用记住的选择）: 按钮存在=True，可用=True，按下=False，图标宽=18，提示=自动换行：已关闭（点击开启，会记住选择），左上像素=00000000，文本框 1 个，WordWrap=False，配置 previewWrap=False
-点一次后: 按钮存在=True，可用=True，按下=True，图标宽=18，提示=自动换行：已开启（点击关闭，会记住选择），左上像素=FF005FB8，文本框 1 个，WordWrap=True，配置 previewWrap=True
-配置已写入 previewWrap: True
-再点一次（回到原状态）: 按钮存在=True，可用=True，按下=False，图标宽=18，提示=自动换行：已关闭（点击开启，会记住选择），左上像素=00000000，文本框 1 个，WordWrap=False，配置 previewWrap=False
