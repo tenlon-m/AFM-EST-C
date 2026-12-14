@@ -3931,7 +3931,8 @@ namespace AfmEst
                 string regionLabel;
                 string regionDir = AiPanel.ResolveTargetDir(this, AiCmdText, out regionLabel);
                 sb.AppendLine("区域: " + regionLabel + " → " + (regionDir ?? "(无)"));
-                var cmd = AiCommand.Parse(AiCmdText, regionDir, null);
+                string otherPane = ActivePane == LeftPane ? RightPane.CurrentPath : LeftPane.CurrentPath;
+                var cmd = AiCommand.Parse(AiCmdText, regionDir, null, otherPane);
                 sb.AppendLine("AI 指令解析自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
                 sb.AppendLine("输入: " + AiCmdText);
                 if (cmd == null)

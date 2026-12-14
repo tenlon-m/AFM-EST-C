@@ -52,10 +52,31 @@ namespace AfmEst
 
         public static AiCommand Parse(string raw, string currentDir, List<string> selected)
         {
+            return Parse(raw, currentDir, selected, null);
+        }
+
+        // otherPaneDir：另一个窗格的当前路径，用来直接对比左右窗格
+        public static AiCommand Parse(string raw, string currentDir, List<string> selected, string otherPaneDir)
+        {
             if (string.IsNullOrEmpty(raw)) return null;
             string text = raw.Trim().Replace('＊', '*');
             if (text.Length < 4) return null;
             string low = text.ToLowerInvariant();
+
+            // 「对比左右窗格的文件区别」这类：不用两个路径，直接拿两个窗格当前目录比
+            bool paneCompare = (low.Contains("左右窗格") || low.Contains("两个窗格") || low.Contains("左右两个窗格")
+                                || low.Contains("左右窗格文件") || low.Contains("左右两边"))
+                               && (low.Contains("对比") || low.Contains("比较") || low.Contains("区别") || low.Contains("差异")
+                                   || low.Contains("不同") || low.Contains("差在"));
+            if (paneCompare && !string.IsNullOrEmpty(currentDir) && !string.IsNullOrEmpty(otherPaneDir))
+            {
+                var pc = new AiCommand { Raw = text };
+                pc.Kind = "diff";
+                pc.Pair.Add(currentDir);
+                pc.Pair.Add(otherPaneDir);
+                pc.Dir = currentDir;
+                return pc;
+            }
 
             string wZip, wHash, wConv, wFind, wDiff, wDup, wSongs;
             int kZip = IndexOfAny(low, new[] { "压缩", "打包" }, out wZip);

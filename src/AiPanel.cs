@@ -152,6 +152,8 @@ namespace AfmEst
             req.Method = "POST";
             req.ContentLength = data.Length;
             var full = new StringBuilder();
+            var thinkBuf = new StringBuilder();
+            int loopCut = 0;
             string finish = null;
 
             using (var reg = token.Register(delegate { try { req.Abort(); } catch { } }))
@@ -216,8 +218,36 @@ namespace AfmEst
                     throw new Exception(msg);
                 }
             }
+            if (loopCut != 0)
+            {
+                string note = "\r\n\r\n[程序] 模型在同一段内容上反复重复（小模型常见的退化循环），已自动停止，"
+                            + "避免一直算下去。可以换个模型，或把「最大输出 tokens」调小后重试。\r\n";
+                if (loopCut == 2) full.Append(note);
+                if (onDelta != null && loopCut == 2) onDelta(note);
+                if (onThinking != null) onThinking(note);
+            }
             if (onFinish != null) onFinish(finish ?? "");
             return full.ToString();
+        }
+
+        // 文本尾部是否在重复同一段（取末 300 字，在全文里出现 4 次以上就判定为退化循环）
+        static bool Repeating(string s)
+        {
+            try
+            {
+                int win = 300;
+                if (s == null || s.Length < win * 4) return false;
+                string tail = s.Substring(s.Length - win);
+                int count = 0, idx = 0;
+                while ((idx = s.IndexOf(tail, idx, StringComparison.Ordinal)) >= 0)
+                {
+                    count++;
+                    idx += win;
+                    if (count >= 4) return true;
+                }
+            }
+            catch { }
+            return false;
         }
 
         static string Trim(string s, int n)
@@ -905,6 +935,13 @@ namespace AfmEst
             label = "当前窗格";
             if (main == null) return null;
             string t = text ?? "";
+            // “左右窗格”是两块一起比，别被下面的“右窗格”抢走
+            if (t.Contains("左右窗格") || t.Contains("两个窗格") || t.Contains("左右两边") || t.Contains("左右两个"))
+            {
+                label = "左右两个窗格";
+                return main.ActivePane != null ? main.ActivePane.CurrentPath
+                     : (main.LeftPane != null ? main.LeftPane.CurrentPath : null);
+            }
             bool nav = t.Contains("导航栏") || t.Contains("导航树") || t.Contains("左侧导航") || t.Contains("左边导航")
                        || t.Contains("导航区") || t.Contains("目录树");
             if (nav)
@@ -941,10 +978,17 @@ namespace AfmEst
                 else if (t.Contains("左侧窗格") || t.Contains("左窗格")) pane = main.LeftPane;
             }
             if (pane != null) { try { sel = pane.GetSelectedPaths(); } catch { } }
-            var cmd = AiCommand.Parse(text, dir, sel);
+            // 另一个窗格的路径：用于“对比左右窗格的文件区别”
+            string otherDir = null;
+            if (main != null)
+            {
+                FilePane other = pane == main.LeftPane ? main.RightPane : main.LeftPane;
+                if (other != null) otherDir = other.CurrentPath;
+            }
+            var cmd = AiCommand.Parse(text, dir, sel, otherDir);
             if (cmd == null) return false;
-            if (cmd.Dir != dir && !string.IsNullOrEmpty(label)) cmd.Note = (cmd.Note == null ? "" : cmd.Note + " ") + "（按" + label + "）";
-            return RunParsedCommand(cmd, text, null);
+            if (!string.IsNullOrEmpty(label)) cmd.Region = label;
+            return RunParsedCommand(cmd, text, "区域：" + label);
         }
 
         // 规则没接住时，让模型把这句话翻成一条结构化操作，再由程序执行
@@ -1012,7 +1056,8 @@ namespace AfmEst
             if (!string.IsNullOrEmpty(cmd.Note))
                 Append(cmd.Note + "\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 9f), true);
             if (cmd.Kind == "bad") return true;
-            if (cmd.Kind != "search" && cmd.Kind != "diff" && cmd.Kind != "dup" && cmd.Kind != "songs" && cmd.Files.Count == 0)
+            if (cmd.Kind != "search" && cmd.Kind != "diff" && cmd.Kind != "dup" && cmd.Kind != "songs"
+                && cmd.Kind != "stats" && cmd.Files.Count == 0)
             {
                 Append("没找到匹配的文件，已停下（没有改动任何文件）。\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 9f), true);
                 return true;
