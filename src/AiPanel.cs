@@ -898,6 +898,32 @@ namespace AfmEst
             return false;
         }
 
+        // 先看这句话针对哪块区域：导航栏 / 左窗格 / 右窗格 / 当前窗格
+        // 返回要操作的目录，label 是给对话区看的区域名
+        public static string ResolveTargetDir(MainForm main, string text, out string label)
+        {
+            label = "当前窗格";
+            if (main == null) return null;
+            string t = text ?? "";
+            bool nav = t.Contains("导航栏") || t.Contains("导航树") || t.Contains("左侧导航") || t.Contains("左边导航")
+                       || t.Contains("导航区") || t.Contains("目录树");
+            if (nav)
+            {
+                string p = main.NavSelectedPath;
+                if (!string.IsNullOrEmpty(p)) { label = "导航栏选中的文件夹"; return p; }
+                label = "导航栏（没选中文件夹，按当前窗格算）";
+                return main.ActivePane != null ? main.ActivePane.CurrentPath : null;
+            }
+            bool right = t.Contains("右侧窗格") || t.Contains("右窗格") || t.Contains("右边窗格") || t.Contains("右侧的面板")
+                         || t.Contains("右边那个");
+            bool left = t.Contains("左侧窗格") || t.Contains("左窗格") || t.Contains("左边窗格") || t.Contains("左边那个");
+            FilePane pane = main.ActivePane;
+            if (right && main.RightPane != null) { pane = main.RightPane; label = "右窗格"; }
+            else if (left && main.LeftPane != null) { pane = main.LeftPane; label = "左窗格"; }
+            else if (pane != null) label = pane == main.LeftPane ? "左窗格（当前）" : (pane == main.RightPane ? "右窗格（当前）" : "当前窗格");
+            return pane != null ? pane.CurrentPath : null;
+        }
+
         // 输入框里写的如果是"把某目录的 *.m4a 转成 MP3"这类本程序能直接做的事，就本机执行
         // 返回 true 表示这句话已被当成操作处理（不再发给模型）
         public bool TryRunCommand(string text)
@@ -906,20 +932,18 @@ namespace AfmEst
             string dir = null;
             List<string> sel = null;
             FilePane pane = main != null ? main.ActivePane : null;
-            // 原话点名了窗格就按那个窗格走（“右窗格有多少个 mp4”）
+            string label;
+            dir = ResolveTargetDir(main, text, out label);
             if (main != null)
             {
                 string t = text ?? "";
-                if (t.Contains("右侧窗格") || t.Contains("右窗格") || t.Contains("右边窗格") || t.Contains("右窗格")) pane = main.RightPane;
-                else if (t.Contains("左侧窗格") || t.Contains("左窗格") || t.Contains("左边窗格")) pane = main.LeftPane;
+                if (t.Contains("右侧窗格") || t.Contains("右窗格")) pane = main.RightPane;
+                else if (t.Contains("左侧窗格") || t.Contains("左窗格")) pane = main.LeftPane;
             }
-            if (pane != null)
-            {
-                dir = pane.CurrentPath;
-                try { sel = pane.GetSelectedPaths(); } catch { }
-            }
+            if (pane != null) { try { sel = pane.GetSelectedPaths(); } catch { } }
             var cmd = AiCommand.Parse(text, dir, sel);
             if (cmd == null) return false;
+            if (cmd.Dir != dir && !string.IsNullOrEmpty(label)) cmd.Note = (cmd.Note == null ? "" : cmd.Note + " ") + "（按" + label + "）";
             return RunParsedCommand(cmd, text, null);
         }
 
@@ -928,7 +952,8 @@ namespace AfmEst
         {
             var main = FindForm() as MainForm;
             if (main == null) return false;
-            string dir = main.ActivePane != null ? main.ActivePane.CurrentPath : null;
+            string label;
+            string dir = ResolveTargetDir(main, text, out label);
             bool hasModel = !string.IsNullOrEmpty(AppConfig.Ai.Model) && !string.IsNullOrEmpty(AppConfig.Ai.BaseUrl);
 
             AiPlan plan = null;
@@ -951,7 +976,7 @@ namespace AfmEst
             var cmd = AiCommand.FromPlan(plan);
             if (cmd == null) return false;
             return RunParsedCommand(cmd, text,
-                (plan.FromModel ? "模型的计划：" : "按原话直接判定：") + PrettyPlan(plan));
+                (plan.FromModel ? "模型的计划：" : "按原话直接判定：") + PrettyPlan(plan) + "（区域：" + label + "）");
         }
 
         static string PrettyPlan(AiPlan p)

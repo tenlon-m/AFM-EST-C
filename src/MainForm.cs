@@ -16,6 +16,23 @@ namespace AfmEst
         public FilePane LeftPane;
         public FilePane RightPane;
         public FilePane ActivePane;
+
+        // 导航栏当前选中的文件夹（AI 对话里说“导航栏/导航树”时按它算）
+        public string NavSelectedPath
+        {
+            get
+            {
+                try
+                {
+                    TreeNode n = _tree == null ? null : _tree.SelectedNode;
+                    if (n == null) return null;
+                    string tag = Convert.ToString(n.Tag);
+                    if (string.IsNullOrEmpty(tag)) return null;
+                    return Directory.Exists(tag) ? tag : null;
+                }
+                catch { return null; }
+            }
+        }
         public string StartPath;
         public string LeftStartPath;   // --left <路径>：启动时左窗格进入该目录（截图/回归用）
         public string RightStartPath;  // --right <路径>：启动时右窗格进入该目录
@@ -3911,7 +3928,10 @@ namespace AfmEst
             var sb = new System.Text.StringBuilder();
             try
             {
-                var cmd = AiCommand.Parse(AiCmdText, LeftPane.CurrentPath, null);
+                string regionLabel;
+                string regionDir = AiPanel.ResolveTargetDir(this, AiCmdText, out regionLabel);
+                sb.AppendLine("区域: " + regionLabel + " → " + (regionDir ?? "(无)"));
+                var cmd = AiCommand.Parse(AiCmdText, regionDir, null);
                 sb.AppendLine("AI 指令解析自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
                 sb.AppendLine("输入: " + AiCmdText);
                 if (cmd == null)

@@ -102,7 +102,8 @@ namespace AfmEst
             var p = new AiPlan { Path = TidyPath(path ?? ""), Recursive = true, FromModel = false };
             bool song = ExtOfSong(t);
             bool same = t.Contains("一模一样") || t.Contains("重复") || t.Contains("重名") || t.Contains("相同内容")
-                        || t.Contains("内容相同") || t.Contains("同一首");
+                        || t.Contains("内容相同") || t.Contains("同一首") || t.Contains("一样的歌")
+                        || t.Contains("同样的歌") || t.Contains("同一首歌") || t.Contains("重复的");
 
             if (same) { p.Action = "dup"; p.AudioOnly = ExtOfSong(t); return p; }
             // “每位歌手几首”这种是列整份歌单，不是只挑重名

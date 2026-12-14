@@ -30,6 +30,7 @@ namespace AfmEst
         public bool AudioOnly;                            // 重复校验：只看音频
         public bool SameNameOnly;                         // 歌单统计：只要“同名不同歌手”
         public string Raw;                                // 原话（统计时用来判断用户点名了哪个格式）
+        public string Region = "当前窗格";                 // 这句话针对哪块区域：左窗格 / 右窗格 / 导航栏
 
         public class SongRow
         {
@@ -62,7 +63,8 @@ namespace AfmEst
             int kConv = IndexOfAny(low, new[] { "转换", "转成", "转为", "转码", "导出为", "换个格式", "换成", "变成" }, out wConv);
             int kFind = IndexOfAny(low, new[] { "搜索", "搜一下", "搜出", "查找", "找一下", "找出", "列出", "找找" }, out wFind);
             int kDiff = IndexOfAny(low, new[] { "对比", "比较", "差异", "差别", "diff" }, out wDiff);
-            int kDup = IndexOfAny(low, new[] { "重复", "重名", "一个歌两份", "duplicate" }, out wDup);
+            int kDup = IndexOfAny(low, new[] { "重复", "重名", "一个歌两份", "duplicate", "一模一样", "内容相同",
+                                              "相同内容", "一样的歌", "同样的歌", "同一首歌" }, out wDup);
             int kSongs = IndexOfAny(low, new[] { "歌名", "歌曲", "歌单", "不同人唱", "不同歌手", "翻唱", "几位歌手", "谁唱的" }, out wSongs);
 
             // 几个动作里取最靠前的那个；都没有就不是指令
@@ -85,7 +87,7 @@ namespace AfmEst
             bool wantsCount = low.Contains("多少") || low.Contains("几个") || low.Contains("几种") || low.Contains("统计")
                               || low.Contains("数量") || low.Contains("各有多") || low.Contains("有多少");
             bool wantsType = low.Contains("类型") || low.Contains("格式") || low.Contains("扩展名") || low.Contains("种类")
-                             || low.Contains("文件数") || AiPlan.HasExtWord(low);
+                             || low.Contains("文件数") || low.Contains("文件") || low.Contains("文件夹") || AiPlan.HasExtWord(low);
             int kStats = (wantsCount && wantsType && kConv < 0 && kZip < 0 && kHash < 0 && kDiff < 0 && kDup < 0 && kSongs < 0) ? 0 : -1;
             if (kStats >= 0) { kw = 0; kind = "stats"; }
             if (kind == null) return null;
@@ -660,7 +662,7 @@ namespace AfmEst
             if (counts.Count == 0) return Dir + " 里没有文件（" + (Recursive ? "含子文件夹" : "只看这一层") + "）。";
 
             var sb = new StringBuilder();
-            sb.AppendLine("【" + (DirFromPrompt ? Dir : "当前窗格 " + Dir) + "】" + (Recursive ? "含子文件夹" : "只看这一层"));
+            sb.AppendLine("【" + (DirFromPrompt ? Dir : Region + " " + Dir) + "】" + (Recursive ? "含子文件夹" : "只看这一层"));
             sb.AppendLine("合计 " + totalFiles + " 个文件 · " + totalDirs + " 个文件夹 · 共 " + Fmt.Size(totalBytes));
             sb.AppendLine();
             foreach (var kv in counts.OrderByDescending(k => k.Value))
