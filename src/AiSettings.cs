@@ -310,7 +310,9 @@ namespace AfmEst
             ai.Provider = ProviderKey();
             ai.BaseUrl = _tbUrl.Text.Trim();
             ai.ApiKey = _tbKey.Text.Trim();
-            ai.Model = _cbModel.Text.Trim();
+            // 模型框空着就保留原来记住的那个，绝不因为“没填”把设置清空
+            string picked = _cbModel.Text.Trim();
+            if (!string.IsNullOrEmpty(picked)) ai.Model = picked;
             ai.Temperature = (double)_numTemp.Value;
             ai.MaxTokens = (int)_numTokens.Value;
             ai.TimeoutSec = (int)_numTimeout.Value;

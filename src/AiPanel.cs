@@ -617,7 +617,11 @@ namespace AfmEst
             _cbModel.SelectedIndexChanged += delegate
             {
                 string m = Convert.ToString(_cbModel.SelectedItem);
-                if (!string.IsNullOrEmpty(m)) { AppConfig.Ai.Model = m; UpdateConfigLabel(); }
+                if (string.IsNullOrEmpty(m) || string.Equals(m, AppConfig.Ai.Model, StringComparison.Ordinal)) return;
+                AppConfig.Ai.Model = m;
+                AppConfig.Save();                 // 选完立刻落盘：就算之后被强杀或崩溃，下次启动还是这个模型
+                UpdateConfigLabel();
+                _status.Text = "已切换到 " + m + "（已记住，下次启动自动用它）";
             };
             _flushTimer = new System.Windows.Forms.Timer { Interval = 80 };
             _flushTimer.Tick += delegate { FlushBuffer(); };
@@ -658,6 +662,24 @@ namespace AfmEst
             ReloadModelList();
         }
 
+        // 在下拉项里找已记住的模型：忽略大小写，也容忍 ollama 省略/补上 ":latest" 的写法
+        int IndexOfModel(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return -1;
+            string a = name.Trim();
+            string aNoTag = a.Contains(":") ? a.Substring(0, a.IndexOf(':')) : a;
+            for (int i = 0; i < _cbModel.Items.Count; i++)
+            {
+                string s = Convert.ToString(_cbModel.Items[i]);
+                if (string.IsNullOrEmpty(s)) continue;
+                if (string.Equals(s, a, StringComparison.OrdinalIgnoreCase)) return i;
+                string sNoTag = s.Contains(":") ? s.Substring(0, s.IndexOf(':')) : s;
+                if (string.Equals(sNoTag, aNoTag, StringComparison.OrdinalIgnoreCase)
+                    && (a.EndsWith(":latest", StringComparison.OrdinalIgnoreCase) || s.EndsWith(":latest", StringComparison.OrdinalIgnoreCase))) return i;
+            }
+            return -1;
+        }
+
         public void ReloadModelList()
         {
             UpdateConfigLabel();
@@ -681,14 +703,31 @@ namespace AfmEst
                         if (models != null)
                         {
                             foreach (var m in models) _cbModel.Items.Add(m.Id);
-                            if (!string.IsNullOrEmpty(AppConfig.Ai.Model)) _cbModel.Text = AppConfig.Ai.Model;
-                            else if (_cbModel.Items.Count > 0) { _cbModel.SelectedIndex = 0; AppConfig.Ai.Model = Convert.ToString(_cbModel.Items[0]); }
-                            _status.Text = "已连接，发现 " + models.Count + " 个模型";
+                            string saved = AppConfig.Ai.Model;
+                            if (!string.IsNullOrEmpty(saved))
+                            {
+                                // 已记住的模型优先；本机列表里没有就原样显示并提示，绝不偷偷换成别的
+                                int hit = IndexOfModel(saved);
+                                if (hit >= 0) { _cbModel.SelectedIndex = hit; _status.Text = "已连接，使用已记住的模型 " + saved; }
+                                else
+                                {
+                                    _cbModel.Text = saved;
+                                    _status.Text = "已连接，发现 " + models.Count + " 个模型（已记住的 " + saved + " 不在本机，请重新选一个）";
+                                }
+                            }
+                            else if (_cbModel.Items.Count > 0)
+                            {
+                                _cbModel.SelectedIndex = 0;
+                                AppConfig.Ai.Model = Convert.ToString(_cbModel.Items[0]);
+                                AppConfig.Save();
+                                _status.Text = "还没有选过模型，先用 " + AppConfig.Ai.Model;
+                            }
+                            else _status.Text = "已连接，但没有可用模型";
                         }
                         else
                         {
                             if (!string.IsNullOrEmpty(AppConfig.Ai.Model)) _cbModel.Text = AppConfig.Ai.Model;
-                            _status.Text = "模型列表获取失败：" + (error ?? "未知错误");
+                            _status.Text = "模型列表获取失败：" + (error ?? "未知错误") + "（仍按已记住的模型尝试）";
                         }
                         UpdateConfigLabel();
                     }));
@@ -749,6 +788,12 @@ namespace AfmEst
         public int AttachedCount { get { return _files.Count; } }
         public string AttachedLabel { get { return _lblFiles.Text; } }
         public string StatusText { get { return _status.Text; } }   // 自检用：面板状态行文字
+        // 自检用：模型下拉框与配置里的模型是否一致
+        public string ModelStateText
+        {
+            get { return "下拉框文字=" + _cbModel.Text + " | 选中序号=" + _cbModel.SelectedIndex + " | 设置里的模型=" + AppConfig.Ai.Model + " | 状态=" + _status.Text; }
+        }
+        public void SaveNow() { AppConfig.Save(); }
         public int ChatScrollPosition { get { return _chat.ScrollPosition; } }   // 自检用：对话区滚动位置
         public string ChatText { get { return _chat.Text; } }                    // 自检用：对话区纯文本
 

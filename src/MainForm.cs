@@ -1449,6 +1449,22 @@ namespace AfmEst
         // --proptest <文件或目录>：核对文件菜单“属性”作用到哪个对象
         public string PropTestPath;
 
+        // --aimodeltest：核对“模型选择是否被记住”——等列表加载完成后把下拉框与设置对照写文件
+        public bool AiModelTest;
+
+        void RunAiModelTest()
+        {
+            var t = new System.Windows.Forms.Timer { Interval = 4000 };
+            t.Tick += delegate
+            {
+                t.Stop();
+                string s = _ai.ModelStateText;
+                try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "aimodel.txt"), s + "\r\n", System.Text.Encoding.UTF8); } catch { }
+                Log.Info("[模型] " + s);
+            };
+            t.Start();
+        }
+
         // --dataclean：核对数据目录清理策略（会真的清理一次，并打印前后对照）
         public bool DataCleanTest;
 
@@ -3494,6 +3510,7 @@ namespace AfmEst
                 if (!string.IsNullOrEmpty(SongsTestPath)) { RunSongsTest(SongsTestPath); return; }
                 if (!string.IsNullOrEmpty(AiPlanText)) { RunAiPlanTest(AiPlanText); return; }
                 if (DataCleanTest) { RunDataCleanTest(); return; }
+                if (AiModelTest) { RunAiModelTest(); return; }
                 if (!string.IsNullOrEmpty(PropOpenPath)) { RunPropOpenTest(PropOpenPath); return; }
                 if (!string.IsNullOrEmpty(NavDropTarget)) { RunNavDropTest(); return; }
                 if (!string.IsNullOrEmpty(NavTestPath)) { RunNavTest(NavTestPath); return; }

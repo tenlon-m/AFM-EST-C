@@ -50,3 +50,5 @@ AFM-EST-data/aicmd.txt
 AFM-EST-data/selftest.txt
 AFM-EST-data/navtest.txt
 _commitmsg.txt
+# 每台机器自己的设置，不随仓库走
+AFM-EST-data/config.json

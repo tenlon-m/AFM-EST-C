@@ -71,6 +71,7 @@ namespace AfmEst
                 if (args.Any(a => string.Equals(a, "--mdsample", StringComparison.OrdinalIgnoreCase))) form.MdSampleTest = true;
                 if (args.Any(a => string.Equals(a, "--statustarget", StringComparison.OrdinalIgnoreCase))) form.StatusTargetTest = true;
                 if (args.Any(a => string.Equals(a, "--dataclean", StringComparison.OrdinalIgnoreCase))) form.DataCleanTest = true;
+                if (args.Any(a => string.Equals(a, "--aimodeltest", StringComparison.OrdinalIgnoreCase))) form.AiModelTest = true;
                 for (int i = 0; i < args.Length - 1; i++)
                 {
                     if (string.Equals(args[i], "--aicmd", StringComparison.OrdinalIgnoreCase))
