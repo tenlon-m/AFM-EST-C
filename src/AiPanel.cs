@@ -836,6 +836,68 @@ namespace AfmEst
         // 自检时置 true：识别到操作后不再弹确认框（脚本验收用）
         public static bool AutoConfirmCommand;
 
+        // 问“你能做什么 / 有哪些命令”时，直接把本程序真能执行的那几条列出来
+        bool TryExplainCapabilities(string text)
+        {
+            string t = (text ?? "").Trim().ToLowerInvariant();
+            bool ask = t.Contains("你能做什么") || t.Contains("能帮我做什么") || t.Contains("能做什么")
+                       || t.Contains("哪些功能") || t.Contains("功能命令") || t.Contains("哪些命令")
+                       || t.Contains("支持哪些") || t.Contains("怎么用你") || t.Contains("帮助命令") || t == "help";
+            if (!ask) return false;
+            var main = FindForm() as MainForm;
+            string dir = main != null && main.ActivePane != null ? main.ActivePane.CurrentPath : "(当前窗格)";
+
+            Append("\r\n你  ·  " + DateTime.Now.ToString("HH:mm") + "\r\n", Theme.P.Accent, new Font("Microsoft YaHei UI", 9f, FontStyle.Bold), true);
+            Append(text, Theme.P.Text, new Font("Microsoft YaHei UI", 9.5f), true);
+            Append("程序  ·  下面这些是我在本机能直接执行的操作，不是命令手册\r\n", Theme.P.SubtleText,
+                   new Font("Microsoft YaHei UI", 9f, FontStyle.Bold), true);
+
+            var sb = new StringBuilder();
+            sb.AppendLine("当前窗格：" + dir + "（说到“当前窗格/这里”就按它算）");
+            sb.AppendLine();
+            sb.AppendLine("1) 统计：这些说法都能直接跑");
+            sb.AppendLine("   「左窗格不同类型文件各有多少个」「这个文件夹有多少 m4a、多少 mp3」");
+            sb.AppendLine("2) 重复校验：");
+            sb.AppendLine("   「校验 D:\\Music 里重复的歌曲」——按大小 + 首尾内容指纹比对，同名不同格式也会单列");
+            sb.AppendLine("3) 歌单统计：");
+            sb.AppendLine("   「列一下歌名相同但不同人唱的歌」「每位歌手有几首歌」——读 MP3/M4A/FLAC 标签");
+            sb.AppendLine("4) 批量转格式：");
+            sb.AppendLine("   「把 D:\\Music 里的 m4a 转成 mp3」（音频 MP3/M4A/WAV/FLAC/OGG，视频 MP4/MKV/MOV/AVI，图片 PNG/JPG）");
+            sb.AppendLine("5) 压缩 / 校验值：");
+            sb.AppendLine("   「把这个文件夹压成 zip」「算一下这里所有文件的 MD5」");
+            sb.AppendLine("6) 搜索：");
+            sb.AppendLine("   「搜索本机所有 *.m4a」「在 D:\\ 里找名字带 雷鬼 的文件」");
+            sb.AppendLine("7) 对比：");
+            sb.AppendLine("   「对比 D:\\A 和 D:\\B 这两个文件夹」——文件夹逐个文件比，文本文件逐行比");
+            sb.AppendLine();
+            sb.AppendLine("都能带路径、都能说“当前窗格”。执行前会先把要做的事说一遍让你确认，只读的统计类不改任何文件。");
+            sb.AppendLine("另外，自由提问（解释概念、看我加进来的文件内容）照旧直接发给模型。");
+            Append(sb.ToString(), Theme.P.Text, new Font("Microsoft YaHei UI", 9.5f), true);
+            _input.Clear();
+            return true;
+        }
+
+        // 判断一句话是不是“对本机文件做事”（而不是纯问答），值不值得先让模型翻成操作
+        public static bool LooksLikeLocalTask(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+            string t = text.Trim();
+            string low = t.ToLowerInvariant();
+            // 明显是问概念/让我写代码的，别拦
+            string[] ask = { "怎么", "如何", "为什么", "是什么", "什么是", "能不能讲", "解释", "原理", "代码", "脚本", "python", "正则", "怎么写" };
+            foreach (string a in ask) if (low.Contains(a)) return false;
+            // 带绝对路径，或者说“当前文件夹/这个目录/批量/所有文件”这类，才当成操作
+            bool hasPath = false;
+            for (int i = 0; i + 2 < t.Length; i++)
+            {
+                if ((char.IsLetter(t[i])) && t[i + 1] == ':' && (t[i + 2] == '\\' || t[i + 2] == '/')) { hasPath = true; break; }
+            }
+            if (hasPath) return true;
+            string[] hints = { "文件夹", "目录", "批量", "所有文件", "这些文件", "当前窗格", "这个文件夹", "整个盘", "本机" };
+            foreach (string h in hints) if (t.Contains(h)) return true;
+            return false;
+        }
+
         // 输入框里写的如果是"把某目录的 *.m4a 转成 MP3"这类本程序能直接做的事，就本机执行
         // 返回 true 表示这句话已被当成操作处理（不再发给模型）
         public bool TryRunCommand(string text)
@@ -843,26 +905,89 @@ namespace AfmEst
             var main = FindForm() as MainForm;
             string dir = null;
             List<string> sel = null;
-            if (main != null && main.ActivePane != null)
+            FilePane pane = main != null ? main.ActivePane : null;
+            // 原话点名了窗格就按那个窗格走（“右窗格有多少个 mp4”）
+            if (main != null)
             {
-                dir = main.ActivePane.CurrentPath;
-                try { sel = main.ActivePane.GetSelectedPaths(); } catch { }
+                string t = text ?? "";
+                if (t.Contains("右侧窗格") || t.Contains("右窗格") || t.Contains("右边窗格") || t.Contains("右窗格")) pane = main.RightPane;
+                else if (t.Contains("左侧窗格") || t.Contains("左窗格") || t.Contains("左边窗格")) pane = main.LeftPane;
+            }
+            if (pane != null)
+            {
+                dir = pane.CurrentPath;
+                try { sel = pane.GetSelectedPaths(); } catch { }
             }
             var cmd = AiCommand.Parse(text, dir, sel);
             if (cmd == null) return false;
+            return RunParsedCommand(cmd, text, null);
+        }
 
+        // 规则没接住时，让模型把这句话翻成一条结构化操作，再由程序执行
+        public bool TryPlanCommand(string text)
+        {
+            var main = FindForm() as MainForm;
+            if (main == null) return false;
+            string dir = main.ActivePane != null ? main.ActivePane.CurrentPath : null;
+            bool hasModel = !string.IsNullOrEmpty(AppConfig.Ai.Model) && !string.IsNullOrEmpty(AppConfig.Ai.BaseUrl);
+
+            AiPlan plan = null;
+            if (hasModel)
+            {
+                var form = new TaskProgressForm("正在理解这句话要做什么…");
+                form.Work = delegate (TaskProgressForm p)
+                {
+                    p.Report("问模型：这句话要做什么、对哪个路径做…", -1);
+                    plan = AiPlan.Ask(AppConfig.Ai.Clone(), text, dir);
+                };
+                form.Run(this);
+            }
+            else
+            {
+                // 没配模型也能干活：按原话里的路径和关键词直接判
+                plan = AiPlan.Guess(text, dir);
+            }
+            if (plan == null) return false;
+            var cmd = AiCommand.FromPlan(plan);
+            if (cmd == null) return false;
+            return RunParsedCommand(cmd, text,
+                (plan.FromModel ? "模型的计划：" : "按原话直接判定：") + PrettyPlan(plan));
+        }
+
+        static string PrettyPlan(AiPlan p)
+        {
+            if (p == null) return "";
+            var parts = new List<string>();
+            parts.Add(p.Action);
+            if (!string.IsNullOrEmpty(p.Path)) parts.Add("路径 " + p.Path);
+            if (!string.IsNullOrEmpty(p.Path2)) parts.Add("另 " + p.Path2);
+            if (!string.IsNullOrEmpty(p.Target)) parts.Add("格式 " + p.Target);
+            if (!string.IsNullOrEmpty(p.Ext)) parts.Add("扩展名 " + p.Ext);
+            if (!string.IsNullOrEmpty(p.Keyword)) parts.Add("关键字 " + p.Keyword);
+            return string.Join(" · ", parts.ToArray());
+        }
+
+        // 把一条已经解析好的指令贴到对话区、确认、执行，并把结果写回
+        bool RunParsedCommand(AiCommand cmd, string text, string planNote)
+        {
+            var main = FindForm() as MainForm;
             var fontText = new Font("Microsoft YaHei UI", 9.5f);
             Append("\r\n你  ·  " + DateTime.Now.ToString("HH:mm") + "\r\n", Theme.P.Accent, new Font("Microsoft YaHei UI", 9f, FontStyle.Bold), true);
             Append(text, Theme.P.Text, fontText, true);
-            Append("程序  ·  这条按本机操作执行，不发给模型\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 9f, FontStyle.Bold), true);
+            bool fromModel = planNote != null && planNote.StartsWith("模型的计划");
+            Append(fromModel ? "程序  ·  已理解你的指令，接着在本机执行（模型只负责看懂句子，文件由程序自己读）\r\n"
+                             : "程序  ·  这条按本机操作执行，没有发给模型\r\n",
+                   Theme.P.SubtleText, new Font("Microsoft YaHei UI", 9f, FontStyle.Bold), true);
             _input.Clear();
 
             string title = cmd.Title();
             Append(title + "\r\n", Color.FromArgb(190, 110, 20), new Font("Microsoft YaHei UI", 9f), true);
+            if (!string.IsNullOrEmpty(planNote))
+                Append(planNote + "\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 9f), true);
             if (!string.IsNullOrEmpty(cmd.Note))
                 Append(cmd.Note + "\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 9f), true);
             if (cmd.Kind == "bad") return true;
-            if (cmd.Kind != "search" && cmd.Kind != "diff" && cmd.Kind != "dup" && cmd.Files.Count == 0)
+            if (cmd.Kind != "search" && cmd.Kind != "diff" && cmd.Kind != "dup" && cmd.Kind != "songs" && cmd.Files.Count == 0)
             {
                 Append("没找到匹配的文件，已停下（没有改动任何文件）。\r\n", Theme.P.SubtleText, new Font("Microsoft YaHei UI", 9f), true);
                 return true;
@@ -890,8 +1015,12 @@ namespace AfmEst
             string tpl = TemplatePrompt();
             if (userText.Length == 0 && _files.Count == 0) { Msg.Info("请输入问题，或先添加要分析的文件。"); return; }
 
+            // 问“你能做什么”时，直接给本程序真实支持的操作清单（不让小模型胡编 Linux 命令）
+            if (userText.Length > 0 && _files.Count == 0 && TryExplainCapabilities(userText)) return;
             // 让程序干活的指令（转格式 / 压缩 / 校验）：能解析就本机直接做，不麻烦模型
             if (userText.Length > 0 && _files.Count == 0 && TryRunCommand(userText)) return;
+            // 规则没接住、但明显是“对本机文件做事”的句子：让模型翻成一条操作，再本地执行
+            if (userText.Length > 0 && _files.Count == 0 && LooksLikeLocalTask(userText) && TryPlanCommand(userText)) return;
 
             if (string.IsNullOrEmpty(AppConfig.Ai.Model))
             {

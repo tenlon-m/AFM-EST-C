@@ -80,6 +80,9 @@ namespace AfmEst
         }
 
         /// <summary>整批追加一段带样式的文字；一批只重绘一次、只滚一次</summary>
+        // 聊天区最多留这么多字，超出就丢最早的，避免长对话越用越卡
+        public int MaxKeep = 240000;
+
         public void AppendSmooth(string text, Color color, Font font)
         {
             AppendSmooth(text, color, font, null);
@@ -89,6 +92,17 @@ namespace AfmEst
         public void AppendSmooth(string text, Color color, Font font, int[] tabs)
         {
             if (string.IsNullOrEmpty(text)) return;
+            // 聊天越堆越长会让重排越来越慢（打字都发涩）：超过上限就砍掉最早的 1/4
+            try
+            {
+                if (TextLength > MaxKeep)
+                {
+                    int cut = TextLength - (MaxKeep - MaxKeep / 4);
+                    Select(0, cut);
+                    SelectedText = "……（更早的对话已省略，可点「清空」重来）\r\n";
+                }
+            }
+            catch { }
             bool wasBottom = IsAtBottom(4);
             SuspendRedraw();
             try

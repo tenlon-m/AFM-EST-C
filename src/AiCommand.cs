@@ -28,6 +28,15 @@ namespace AfmEst
         public List<string> Pair = new List<string>();    // 对比用：左右两个路径
         public List<string> Hits = new List<string>();    // 搜索命中的文件（供窗格定位）
         public bool AudioOnly;                            // 重复校验：只看音频
+        public bool SameNameOnly;                         // 歌单统计：只要“同名不同歌手”
+        public string Raw;                                // 原话（统计时用来判断用户点名了哪个格式）
+
+        public class SongRow
+        {
+            public string Title;
+            public string Artist;
+            public string Path;
+        }
 
         static readonly string[] AudioTargets = { "MP3", "M4A", "AAC", "WAV", "FLAC", "OGG" };
         static readonly string[] VideoTargets = { "MP4", "MKV", "MOV", "AVI", "WEBM", "FLV" };
@@ -47,13 +56,14 @@ namespace AfmEst
             if (text.Length < 4) return null;
             string low = text.ToLowerInvariant();
 
-            string wZip, wHash, wConv, wFind, wDiff, wDup;
+            string wZip, wHash, wConv, wFind, wDiff, wDup, wSongs;
             int kZip = IndexOfAny(low, new[] { "压缩", "打包" }, out wZip);
             int kHash = IndexOfAny(low, new[] { "md5", "sha256", "哈希", "校验值", "校验和" }, out wHash);
             int kConv = IndexOfAny(low, new[] { "转换", "转成", "转为", "转码", "导出为", "换个格式", "换成", "变成" }, out wConv);
             int kFind = IndexOfAny(low, new[] { "搜索", "搜一下", "搜出", "查找", "找一下", "找出", "列出", "找找" }, out wFind);
             int kDiff = IndexOfAny(low, new[] { "对比", "比较", "差异", "差别", "diff" }, out wDiff);
             int kDup = IndexOfAny(low, new[] { "重复", "重名", "一个歌两份", "duplicate" }, out wDup);
+            int kSongs = IndexOfAny(low, new[] { "歌名", "歌曲", "歌单", "不同人唱", "不同歌手", "翻唱", "几位歌手", "谁唱的" }, out wSongs);
 
             // 几个动作里取最靠前的那个；都没有就不是指令
             string kind = null; int kw = -1;
@@ -64,10 +74,26 @@ namespace AfmEst
             if (kDiff >= 0 && (kw < 0 || kDiff < kw)) { kw = kDiff; kind = "diff"; }
             // 「重复」优先级最高：写成“校验/列出 重复的歌曲”时不该被当成哈希或搜索
             if (kDup >= 0) { kw = kDup; kind = "dup"; }
+            // 歌名/歌手统计（“歌名相同但不同人唱”“统计歌曲和歌手”）：
+            // 句子里同时有转格式/压缩/哈希/对比时不抢，交给那些动作
+            else if (kSongs >= 0 && (low.Contains("歌名") || low.Contains("歌手") || low.Contains("歌曲") || low.Contains("歌单")
+                     || low.Contains("不同人") || low.Contains("翻唱") || low.Contains("谁唱"))
+                     && kConv < 0 && kZip < 0 && kHash < 0 && kDiff < 0)
+            { kw = kSongs; kind = "songs"; }
+            // 本机文件类型统计（“左窗格不同类型文件各有多少个”“多少 m4a、多少 MP3”）：
+            // 只要没有转格式/压缩/哈希/对比/重复/歌单这些更明确的动作，就按统计处理
+            bool wantsCount = low.Contains("多少") || low.Contains("几个") || low.Contains("几种") || low.Contains("统计")
+                              || low.Contains("数量") || low.Contains("各有多") || low.Contains("有多少");
+            bool wantsType = low.Contains("类型") || low.Contains("格式") || low.Contains("扩展名") || low.Contains("种类")
+                             || low.Contains("文件数") || AiPlan.HasExtWord(low);
+            int kStats = (wantsCount && wantsType && kConv < 0 && kZip < 0 && kHash < 0 && kDiff < 0 && kDup < 0 && kSongs < 0) ? 0 : -1;
+            if (kStats >= 0) { kw = 0; kind = "stats"; }
             if (kind == null) return null;
 
-            var cmd = new AiCommand();
+            var cmd = new AiCommand { Raw = text };
             if (kind == "dup") return ParseDup(text, low, cmd, currentDir);
+            if (kind == "songs") return ParseSongs(text, low, cmd, currentDir);
+            if (kind == "stats") return ParseStats(text, low, cmd, currentDir);
             if (kind == "search") return ParseSearch(text, low, cmd, currentDir);
             if (kind == "diff") return ParseDiff(text, low, cmd, currentDir);
             string path = null;
@@ -317,6 +343,43 @@ namespace AfmEst
             return cmd;
         }
 
+        // 「统计 D:\Music\雷鬼版 里歌名相同但不同人唱的歌曲」——读音频标签再按歌名分组
+        static AiCommand ParseSongs(string text, string low, AiCommand cmd, string currentDir)
+        {
+            cmd.Kind = "songs";
+            cmd.AudioOnly = true;
+            string path = null; int at;
+            string cand = ExtractPath(text, out at);
+            if (!string.IsNullOrEmpty(cand)) { path = TrimPath(cand); cmd.DirFromPrompt = true; }
+            if (path == null && (low.Contains("当前") || low.Contains("此文件夹") || low.Contains("这个文件夹")
+                || low.Contains("当前目录") || low.Contains("当前窗格") || low.Contains("这里")))
+            { path = currentDir; cmd.DirFromPrompt = true; }
+
+            cmd.Recursive = true;
+            if (low.Contains("不含子") || low.Contains("不看子") || low.Contains("只要当前层") || low.Contains("只看这一层")
+                || low.Contains("不要子文件") || low.Contains("仅当前目录"))
+                cmd.Recursive = false;
+
+            cmd.SameNameOnly = low.Contains("同名") || low.Contains("歌名相同") || low.Contains("同一个歌名")
+                || low.Contains("不同人") || low.Contains("不同歌手") || low.Contains("翻唱")
+                || low.Contains("几个人唱") || low.Contains("几位歌手");
+
+            if (path == null)
+            {
+                path = currentDir;
+                cmd.Note = "没写目录，按当前窗格目录查。";
+            }
+            if (path == null || (!Directory.Exists(path) && !File.Exists(path)))
+            {
+                cmd.Dir = path;
+                cmd.Kind = "bad";
+                cmd.Note = "没找到这个目录：" + (path ?? "(空)");
+                return cmd;
+            }
+            cmd.Dir = Directory.Exists(path) ? path : Path.GetDirectoryName(path);
+            return cmd;
+        }
+
         static string QuotedText(string text)
         {
             string[] pairs = { "“”", "\"\"", "「」", "‘’" };
@@ -416,6 +479,219 @@ namespace AfmEst
             return s;
         }
 
+        // ---------------------------------------------------------------- 由模型的结构化计划构造指令
+
+        static bool TakeDir(AiCommand cmd, string path, bool recursive)
+        {
+            if (string.IsNullOrEmpty(path) || (!Directory.Exists(path) && !File.Exists(path)))
+            {
+                cmd.Dir = path;
+                cmd.Kind = "bad";
+                cmd.Note = "没找到这个路径：" + (string.IsNullOrEmpty(path) ? "(空)" : path);
+                return false;
+            }
+            cmd.Dir = Directory.Exists(path) ? path : Path.GetDirectoryName(path);
+            cmd.Recursive = recursive;
+            return true;
+        }
+
+        /// <summary>模型给出的 {action,path,...} → 本程序能跑的指令；认不出就返回 null</summary>
+        public static AiCommand FromPlan(AiPlan plan)
+        {
+            if (plan == null) return null;
+            string a = (plan.Action ?? "").Trim().ToLowerInvariant();
+            if (a.Length == 0 || a == "none") return null;
+            var cmd = new AiCommand();
+            cmd.DirFromPrompt = !string.IsNullOrEmpty(plan.Path);
+
+            if (a == "search")
+            {
+                cmd.Kind = "search";
+                cmd.Recursive = true;
+                if (!string.IsNullOrEmpty(plan.Path) && (Directory.Exists(plan.Path) || File.Exists(plan.Path)))
+                {
+                    cmd.Dir = Directory.Exists(plan.Path) ? plan.Path : Path.GetDirectoryName(plan.Path);
+                    cmd.Roots.Add(cmd.Dir);
+                }
+                else
+                {
+                    foreach (DriveInfo di in DriveInfo.GetDrives())
+                    {
+                        try
+                        {
+                            if (di.IsReady && (di.DriveType == DriveType.Fixed || di.DriveType == DriveType.Removable))
+                                cmd.Roots.Add(di.RootDirectory.FullName);
+                        }
+                        catch { }
+                    }
+                    cmd.Dir = "本机所有磁盘";
+                    if (cmd.Roots.Count == 0) { cmd.Kind = "bad"; cmd.Note = "没找到可搜索的磁盘。"; return cmd; }
+                }
+                if (!string.IsNullOrEmpty(plan.Ext)) cmd.Pattern = "*" + plan.Ext;
+                if (!string.IsNullOrEmpty(plan.Keyword)) cmd.Keyword = plan.Keyword;
+                if (cmd.Pattern == null && string.IsNullOrEmpty(cmd.Keyword)) return null;
+                return cmd;
+            }
+
+            if (a == "stats")
+            {
+                cmd.Kind = "stats";
+                cmd.Raw = "";
+                if (!TakeDir(cmd, plan.Path, plan.Recursive)) return cmd;
+                return cmd;
+            }
+
+            if (a == "dup")
+            {
+                cmd.Kind = "dup";
+                cmd.AudioOnly = plan.AudioOnly;
+                if (!TakeDir(cmd, plan.Path, plan.Recursive)) return cmd;
+                return cmd;
+            }
+
+            if (a == "songs")
+            {
+                cmd.Kind = "songs";
+                cmd.AudioOnly = true;
+                cmd.SameNameOnly = plan.SameName;
+                if (!TakeDir(cmd, plan.Path, plan.Recursive)) return cmd;
+                return cmd;
+            }
+
+            if (a == "diff")
+            {
+                cmd.Kind = "diff";
+                cmd.Pair.Add(plan.Path);
+                cmd.Pair.Add(plan.Path2);
+                if (string.IsNullOrEmpty(plan.Path) || string.IsNullOrEmpty(plan.Path2)
+                    || (!Directory.Exists(plan.Path) && !File.Exists(plan.Path))
+                    || (!Directory.Exists(plan.Path2) && !File.Exists(plan.Path2)))
+                {
+                    cmd.Kind = "bad";
+                    cmd.Note = "对比需要两个真实存在的路径，模型只给出了：" + plan.Path + " ｜ " + plan.Path2;
+                    return cmd;
+                }
+                cmd.Dir = Directory.Exists(plan.Path) ? plan.Path : Path.GetDirectoryName(plan.Path);
+                return cmd;
+            }
+
+            if (a == "convert")
+            {
+                string fmt = (plan.Target ?? "").Trim().TrimStart('.').ToUpperInvariant();
+                if (fmt == "JPG") fmt = "JPEG";
+                bool isImage = ImageTargets.Contains(fmt);
+                bool isMedia = AudioTargets.Contains(fmt) || VideoTargets.Contains(fmt);
+                if (!isImage && !isMedia) return null;
+                cmd.Kind = isImage ? "image" : "media";
+                cmd.Format = fmt;
+                if (!string.IsNullOrEmpty(plan.Ext)) cmd.Pattern = "*" + plan.Ext;
+                if (!TakeDir(cmd, plan.Path, plan.Recursive)) return cmd;
+                Collect(cmd);
+                return cmd;
+            }
+
+            if (a == "zip" || a == "md5")
+            {
+                cmd.Kind = a == "zip" ? "zip" : "hash";
+                if (!TakeDir(cmd, plan.Path, plan.Recursive)) return cmd;
+                Collect(cmd);
+                return cmd;
+            }
+            return null;
+        }
+
+        // ---------------------------------------------------------------- 文件类型统计
+
+        static AiCommand ParseStats(string text, string low, AiCommand cmd, string currentDir)
+        {
+            string dir = currentDir;
+            string cand;
+            int at;
+            cand = ExtractPath(text, out at);
+            if (!string.IsNullOrEmpty(cand))
+            {
+                string p = TrimPath(cand);
+                if (Directory.Exists(p)) { dir = p; cmd.DirFromPrompt = true; }
+                else if (File.Exists(p)) { dir = Path.GetDirectoryName(p); cmd.DirFromPrompt = true; }
+            }
+            if (string.IsNullOrEmpty(dir)) { cmd.Kind = "bad"; cmd.Note = "不知道该统计哪个目录。"; return cmd; }
+            cmd.Kind = "stats";
+            cmd.Dir = dir;
+            cmd.Recursive = low.Contains("包含子文件夹") || low.Contains("含子文件夹") || low.Contains("递归") || low.Contains("所有子");
+            return cmd;
+        }
+
+        string RunStats(Control owner)
+        {
+            var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            var sizes = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            int totalFiles = 0, totalDirs = 0;
+            long totalBytes = 0;
+            var opt = Recursive ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly;
+            var form = new TaskProgressForm("正在统计 " + Dir + " 里的文件类型");
+            form.Work = delegate (TaskProgressForm p)
+            {
+                try
+                {
+                    foreach (string d in Directory.EnumerateDirectories(Dir, "*", opt))
+                    {
+                        if (p.Cts.IsCancellationRequested) return;
+                        totalDirs++;
+                    }
+                    foreach (string f in Directory.EnumerateFiles(Dir, "*", opt))
+                    {
+                        if (p.Cts.IsCancellationRequested) return;
+                        string ext = Path.GetExtension(f);
+                        if (string.IsNullOrEmpty(ext)) ext = "(无扩展名)";
+                        ext = ext.ToLowerInvariant();
+                        int n; sizes.TryGetValue(ext, out long sz);
+                        counts.TryGetValue(ext, out n);
+                        counts[ext] = n + 1;
+                        long len = 0;
+                        try { len = new FileInfo(f).Length; } catch { }
+                        sizes[ext] = sz + len;
+                        totalFiles++; totalBytes += len;
+                        if (totalFiles % 200 == 0) p.Report("已统计 " + totalFiles + " 个文件…", -1);
+                    }
+                }
+                catch (Exception ex) { Log.Warn("统计失败: " + ex.Message); }
+            };
+            form.Run(owner);
+            if (counts.Count == 0) return Dir + " 里没有文件（" + (Recursive ? "含子文件夹" : "只看这一层") + "）。";
+
+            var sb = new StringBuilder();
+            sb.AppendLine("【" + (DirFromPrompt ? Dir : "当前窗格 " + Dir) + "】" + (Recursive ? "含子文件夹" : "只看这一层"));
+            sb.AppendLine("合计 " + totalFiles + " 个文件 · " + totalDirs + " 个文件夹 · 共 " + Fmt.Size(totalBytes));
+            sb.AppendLine();
+            foreach (var kv in counts.OrderByDescending(k => k.Value))
+                sb.AppendLine("  " + kv.Key.PadRight(12) + kv.Value.ToString().PadLeft(6) + " 个   "
+                              + Fmt.Size(sizes.ContainsKey(kv.Key) ? sizes[kv.Key] : 0));
+
+            // 用户点名了某个格式，就把那一条先单独说清楚
+            string named = null;
+            string lowText = (Raw ?? "").ToLowerInvariant();
+            // 用户点了多个格式时，按在句子里出现的先后顺序取第一个（“多少 m4a？多少 MP3？”先答 m4a）
+            int bestAt = int.MaxValue;
+            foreach (string e in AudioExts.Concat(VideoExts).Concat(ImageExts))
+            {
+                int pos = lowText.IndexOf(e.TrimStart('.'), StringComparison.Ordinal);
+                if (pos >= 0 && pos < bestAt) { bestAt = pos; named = e; }
+            }
+            if (named == null) named = AiPlan.FirstExtWord(lowText);
+            if (!string.IsNullOrEmpty(named) && counts.ContainsKey(named))
+                sb.AppendLine().AppendLine("你问的 " + named + "：" + counts[named] + " 个，共 " + Fmt.Size(sizes[named]) + "。");
+
+            try
+            {
+                string outPath = Path.Combine(AppPaths.DataDir, "文件类型统计.txt");
+                File.WriteAllText(outPath, sb.ToString(), System.Text.Encoding.UTF8);
+                sb.AppendLine().AppendLine("完整清单已存：" + outPath);
+            }
+            catch { }
+            return sb.ToString().TrimEnd();
+        }
+
+
         // ---------------------------------------------------------------- 说明
 
         public string FormatExt()
@@ -441,6 +717,13 @@ namespace AfmEst
                 return "校验 " + Dir + " 里重复的" + (AudioOnly ? "歌曲" : "文件")
                      + "（" + (Recursive ? "含子文件夹" : "只看这一层") + "）：先按文件大小分组，同大小的再算 首 512KB + 尾 512KB 内容指纹，"
                      + "指纹相同的算重复；文件名相同但内容不同的也单独列一份。只读扫描，不会删任何文件。";
+            if (Kind == "stats")
+                return "统计 " + Dir + " 里各类文件的数量和大小（" + (Recursive ? "含子文件夹" : "只看这一层") + "）：按扩展名分组，只读扫描，不改任何文件。";
+            if (Kind == "songs")
+                return (SameNameOnly ? "统计 " + Dir + " 里【歌名相同、但不同歌手唱的】歌曲" : "统计 " + Dir + " 里的歌曲（歌名 / 歌手）")
+                     + "（" + (Recursive ? "含子文件夹" : "只看这一层") + "）：逐首读音频标签里的 歌名 和 歌手"
+                     + "（M4A/MP4 读 ©nam·©ART，MP3 读 ID3，FLAC 读 Vorbis；读不到就按「歌手 - 歌名」拆文件名），"
+                     + "再按歌名分组。只读，不改文件。";
             if (Kind == "media")
                 return "把 " + Dir + " 里的 " + (Pattern == null ? "全部音视频" : what) + "（" + n + "）转成 " + Format
                      + "，输出到各自所在目录，文件名不变、只换扩展名 " + FormatExt() + "。";
@@ -475,6 +758,8 @@ namespace AfmEst
             if (Kind == "search") return RunSearch(owner);
             if (Kind == "diff") return RunDiff(owner);
             if (Kind == "dup") return RunDup(owner);
+            if (Kind == "songs") return RunSongs(owner);
+            if (Kind == "stats") return RunStats(owner);
             if (Files.Count == 0) return "这个目录里没有匹配的文件（" + Dir + (Pattern == null ? "" : " · " + Pattern) + "）。";
             if (Kind == "media") return RunMedia(owner);
             if (Kind == "image") return RunImage(owner);
@@ -489,6 +774,162 @@ namespace AfmEst
                 return "已打开校验面板（" + Files.Count + " 个文件），MD5 / SHA-256 可直接复制。";
             }
             return null;
+        }
+
+        string RunSongs(Control owner)
+        {
+            var rows = new List<SongRow>();
+            var noTag = new List<string>();
+            var form = new TaskProgressForm("正在读 " + Dir + " 里每首歌的歌名和歌手");
+            form.Work = delegate (TaskProgressForm p)
+            {
+                var opt = Recursive ? SearchOption.AllDirectories : SearchOption.TopDirectoryOnly;
+                int n = 0;
+                try
+                {
+                    foreach (string f in Directory.EnumerateFiles(Dir, "*", opt))
+                    {
+                        if (p.Cts.IsCancellationRequested) return;
+                        if (!AudioExts.Contains(Path.GetExtension(f).ToLowerInvariant())) continue;
+                        n++;
+                        if (n % 20 == 0) p.Report("已读 " + n + " 首…", -1);
+                        string title, artist;
+                        AudioTags.Read(f, out title, out artist);
+                        rows.Add(new SongRow { Title = title, Artist = artist, Path = f });
+                        if (string.IsNullOrWhiteSpace(artist)) noTag.Add(f);
+                    }
+                }
+                catch { }
+            };
+            form.Run(owner);
+
+            var sb = new StringBuilder();
+            if (rows.Count == 0)
+            {
+                sb.Append("扫描 ").Append(Dir).Append("：没有音频文件。");
+                return sb.ToString();
+            }
+            sb.Append("扫描 ").Append(Dir).Append("：").Append(rows.Count).Append(" 首（")
+              .Append(Recursive ? "含子文件夹" : "只看这一层").Append("）");
+            if (noTag.Count > 0) sb.Append("；其中 ").Append(noTag.Count).Append(" 首没有歌手标签，已按文件名拆");
+            sb.AppendLine();
+
+            // 歌名归一后分组：括号里的版本/后缀不影响“是不是同一首歌”
+            foreach (var r in rows) r.Title = r.Title ?? "";
+            var groups = rows.GroupBy(r => SongKey(r.Title)).ToList();
+            var sameName = groups
+                .Select(g => new { Key = g.Key, Rows = g.ToList() })
+                .Select(x => new { x.Key, x.Rows, Artists = x.Rows.Select(r => (r.Artist ?? "").Trim()).Where(a => a.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).ToList() })
+                .Where(x => x.Rows.Count > 1 && x.Artists.Count > 1)
+                .OrderByDescending(x => x.Artists.Count)
+                .ToList();
+
+            if (SameNameOnly)
+            {
+                if (sameName.Count == 0)
+                    sb.Append("没有找到“歌名相同、歌手不同”的歌（共 ").Append(groups.Count).Append(" 个歌名，" + rows.Count + " 首）。");
+                else
+                {
+                    sb.Append("歌名相同、歌手不同的有 ").Append(sameName.Count).Append(" 首（组）：");
+                    int k = 0;
+                    foreach (var g in sameName)
+                    {
+                        k++;
+                        if (k > 20) { sb.Append("\r\n…（其余 ").Append(sameName.Count - 20).Append(" 组见清单文件）"); break; }
+                        sb.Append("\r\n\r\n").Append(k).Append(". 《").Append(SongDisplay(g.Rows[0].Title)).Append("》 —— ")
+                          .Append(g.Artists.Count).Append(" 位歌手：").Append(string.Join("、", g.Artists.ToArray()));
+                        foreach (var r in g.Rows)
+                            sb.Append("\r\n     ").Append(string.IsNullOrWhiteSpace(r.Artist) ? "(无歌手标签)" : r.Artist)
+                              .Append("  ·  ").Append(r.Path);
+                    }
+                }
+            }
+            else
+            {
+                sb.Append("共 ").Append(groups.Count).Append(" 个歌名、")
+                  .Append(rows.Select(r => (r.Artist ?? "").Trim()).Where(a => a.Length > 0).Distinct(StringComparer.OrdinalIgnoreCase).Count())
+                  .Append(" 位歌手；其中歌名相同但歌手不同的 ").Append(sameName.Count).Append(" 组。");
+                int k = 0;
+                foreach (var g in sameName)
+                {
+                    k++;
+                    if (k > 10) { sb.Append("\r\n…（其余 ").Append(sameName.Count - 10).Append(" 组见清单文件）"); break; }
+                    sb.Append("\r\n  · 《").Append(SongDisplay(g.Rows[0].Title)).Append("》：").Append(string.Join("、", g.Artists.ToArray()));
+                }
+            }
+
+            // 清单落盘
+            try
+            {
+                string outFile = Path.Combine(AppPaths.DataDir, SameNameOnly ? "同名不同歌手.txt" : "歌单.txt");
+                var full = new StringBuilder();
+                full.Append("歌曲标签统计  ").Append(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")).AppendLine();
+                full.Append("目录 ").Append(Dir).Append("（").Append(Recursive ? "含子文件夹" : "只看这一层").Append("）").AppendLine();
+                full.Append("歌曲 ").Append(rows.Count).Append(" 首，歌名 ").Append(groups.Count).Append(" 个").AppendLine();
+                full.AppendLine();
+                full.AppendLine("== 歌名相同、歌手不同 ==");
+                if (sameName.Count == 0) full.AppendLine("（没有）");
+                foreach (var g in sameName)
+                {
+                    full.Append("《").Append(SongDisplay(g.Rows[0].Title)).Append("》  ").Append(g.Artists.Count).Append(" 位：")
+                        .Append(string.Join("、", g.Artists.ToArray())).AppendLine();
+                    foreach (var r in g.Rows) full.AppendLine("    " + (r.Artist ?? "(无)") + "  ·  " + r.Path);
+                    full.AppendLine();
+                }
+                full.AppendLine("== 全部歌曲 ==");
+                foreach (var r in rows.OrderBy(r => r.Title, StringComparer.CurrentCultureIgnoreCase))
+                    full.AppendLine((r.Artist ?? "(无歌手)") + "  -  " + r.Title + "    " + r.Path);
+                File.WriteAllText(outFile, full.ToString(), Encoding.UTF8);
+                sb.Append("\r\n\r\n完整清单：").Append(outFile);
+            }
+            catch { }
+
+            var main = owner != null ? owner.FindForm() as MainForm : null;
+            if (main != null)
+            {
+                string aim = sameName.Count > 0 ? sameName[0].Rows[0].Path : rows[0].Path;
+                try { main.LocateInLeftPane(aim); sb.Append("\r\n已在左窗格定位：").Append(Path.GetFileName(aim)); } catch { }
+            }
+            sb.Append("\r\n（只读统计：标签读不到时会按「歌手 - 歌名」拆文件名，想改标签可以用工具面板的功能，或告诉我按文件名统计。）");
+            return sb.ToString();
+        }
+
+        // 歌名归一：忽略大小写、空格、BOM，去掉结尾的「(雷鬼版)」「- 伴奏」「Remix」这类版本标记，
+// 这样「爱江山更爱美人 (雷鬼版)」和「爱江山更爱美人」会被认成同一首歌
+        static string SongKey(string title)
+        {
+            string n = (title ?? "").Replace("\uFEFF", "").Replace("\u200B", "").ToLowerInvariant();
+            n = n.Replace('（', '(').Replace('）', ')').Replace('【', '[').Replace('】', ']').Replace('　', ' ');
+            n = System.Text.RegularExpressions.Regex.Replace(n, @"\s+", " ");
+            n = n.Trim();
+            // 反复去掉结尾的括号说明：(雷鬼版) (伴奏) [Live] …
+            for (int i = 0; i < 3; i++)
+            {
+                string m = System.Text.RegularExpressions.Regex.Replace(n, @"\s*[\(\[](?:[^\(\)\[\]]{1,20})[\)\]]\s*$", "");
+                if (m == n) break;
+                n = m;
+            }
+            // 去掉结尾的版本词（不带括号直接连着的写法）
+            n = System.Text.RegularExpressions.Regex.Replace(n,
+                @"\s*[-_—·]?\s*(雷鬼版|雷鬼|伴奏版|伴奏|现场版|翻唱版|翻唱|remix|dj版|舞曲版|新版|完整版)\s*$", "");
+            n = System.Text.RegularExpressions.Regex.Replace(n, @"[\s\-_—·]+$", "");
+            return n.Trim();
+        }
+
+        // 显示用的歌名：去掉结尾的版本标记，但保留原来的大小写和写法
+        static string SongDisplay(string title)
+        {
+            string n = (title ?? "").Replace("\uFEFF", "").Replace("\u200B", "").Trim();
+            for (int i = 0; i < 3; i++)
+            {
+                string m = System.Text.RegularExpressions.Regex.Replace(n, @"\s*[\(（\[【](?:[^\(\)（）\[\]【】]{1,20})[\)）\]】]\s*$", "");
+                if (m == n) break;
+                n = m;
+            }
+            n = System.Text.RegularExpressions.Regex.Replace(n,
+                @"\s*[-_—·]?\s*(雷鬼版|雷鬼|伴奏版|伴奏|现场版|翻唱版|翻唱|remix|dj版|舞曲版|新版|完整版)\s*$", "");
+            n = System.Text.RegularExpressions.Regex.Replace(n, @"[\s\-_—·]+$", "");
+            return n.Trim().Length == 0 ? (title ?? "") : n.Trim();
         }
 
         const int MaxHits = 3000;

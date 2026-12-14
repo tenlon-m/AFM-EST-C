@@ -90,6 +90,7 @@ namespace AfmEst
         ToolStrip _toolbar;
         Timer _timer, _previewTimer;
         string _pendingPreview;
+        DateTime _lastTickAt = DateTime.MinValue;
         bool _navVisible = true;
 
         public MainForm()
@@ -522,6 +523,7 @@ namespace AfmEst
                 Dialogs.HashFiles(this, paths.ToArray());
             }));
             tools.DropDownItems.Add(new ToolStripSeparator());
+            tools.DropDownItems.Add(MenuItem("数据目录 / 清理...", "", delegate { DataJanitor.ShowDialog(this); }));
             tools.DropDownItems.Add(MenuItem("设置...", "", delegate
             {
                 using (var dlg = new SettingsDialog()) dlg.ShowDialog(this);
@@ -1429,6 +1431,74 @@ namespace AfmEst
 
         // --proptest <文件或目录>：核对文件菜单“属性”作用到哪个对象
         public string PropTestPath;
+
+        // --aiplan "句子"：核对“模型把一句话翻成本机操作”的效果
+        public string AiPlanText;
+
+        void RunAiPlanTest(string text)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("模型指令翻译自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("输入: " + text);
+            sb.AppendLine("模型: " + (string.IsNullOrEmpty(AppConfig.Ai.Model) ? "(未选)" : AppConfig.Ai.Model)
+                          + " · 地址: " + AppConfig.Ai.BaseUrl);
+            try
+            {
+                Log.Warn("[aiplan] 开始，文本=" + text);
+                sb.AppendLine("看起来像本机任务: " + AiPanel.LooksLikeLocalTask(text));
+                var g = AiPlan.Guess(text, LeftPane.CurrentPath);
+                Log.Warn("[aiplan] 直接判定完成");
+                sb.AppendLine("不看模型直接判定: " + (g == null ? "null" : g.Action + " · path=" + g.Path + " · ext=" + g.Ext
+                              + " · target=" + g.Target + " · sameName=" + g.SameName));
+                var plan = AiPlan.Ask(AppConfig.Ai.Clone(), text, LeftPane.CurrentPath);
+                Log.Warn("[aiplan] 模型返回 " + (plan == null ? "null" : plan.Action));
+                if (plan == null) sb.AppendLine("模型计划: null（没给出可用 JSON，已改用上面的直接判定）");
+                else
+                {
+                    sb.AppendLine("模型计划: " + (plan.FromModel ? "" : "(改判) ") + "action=" + plan.Action + " · path=" + plan.Path + " · path2=" + plan.Path2
+                                  + " · target=" + plan.Target + " · ext=" + plan.Ext + " · keyword=" + plan.Keyword
+                                  + " · recursive=" + plan.Recursive);
+                    var cmd = AiCommand.FromPlan(plan);
+                    sb.AppendLine("转成本机指令: " + (cmd == null ? "null（认不出，仍走问答）" : cmd.Kind + " → " + cmd.Title()));
+                }
+            }
+            catch (Exception ex) { sb.AppendLine("[异常] " + ex.Message); }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "aiplan.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+        }
+
+        // --songstest <目录>：核对“统计歌名相同但不同人唱的歌曲”这条指令
+        public string SongsTestPath;
+
+        void RunSongsTest(string dir)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("歌单统计自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            string[] texts =
+            {
+                "帮我统计列出" + dir + "中歌名相同，但不同人唱的歌曲列表？",
+                "统计" + dir + "里的歌曲和歌手"
+            };
+            bool oldSilent = Msg.Silent, oldAuto = TaskProgressForm.AutoRun;
+            try
+            {
+                foreach (string text in texts)
+                {
+                    sb.AppendLine();
+                    sb.AppendLine("输入: " + text);
+                    var cmd = AiCommand.Parse(text, dir, null);
+                    if (cmd == null) { sb.AppendLine("解析: null（会被转给模型，属于没接住）"); continue; }
+                    sb.AppendLine("解析: 类型=" + cmd.Kind + " · 目录=" + cmd.Dir + " · 含子文件夹=" + cmd.Recursive
+                                  + " · 只要同名不同歌手=" + cmd.SameNameOnly);
+                    if (cmd.Kind == "bad") { sb.AppendLine("说明: " + cmd.Title()); continue; }
+                    Msg.Silent = true; TaskProgressForm.AutoRun = true;
+                    sb.AppendLine("------ 执行结果 ------");
+                    sb.AppendLine(cmd.Run(this));
+                }
+            }
+            catch (Exception ex) { sb.AppendLine("[异常] " + ex.Message); }
+            finally { Msg.Silent = oldSilent; TaskProgressForm.AutoRun = oldAuto; }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "songstest.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+        }
 
         // --duptest <目录>：核对“校验某目录里重复歌曲并列出”这条指令能否被本机识别并跑出结果
         public string DupTestPath;
@@ -3196,6 +3266,8 @@ namespace AfmEst
                 SyncLayoutButtons();
             }
             _tabs.SelectedTab = page;
+            // 切到「预览」时才按当前选中补一次预览（平时不建预览器，省 CPU）
+            if (page == _tabPreview) { try { RefreshPreviewIfVisible(); } catch { } }
         }
 
         void ToggleFunctionPanel()
@@ -3250,15 +3322,22 @@ namespace AfmEst
         // ------------------------------------------------------------ lifecycle
         void OnLoaded(object sender, EventArgs e)
         {
+            // 启动耗时逐段记日志：以后一旦“启动未响应”，看日志就知道卡在哪一步
+            DataJanitor.AutoClean();
+            var swAll = System.Diagnostics.Stopwatch.StartNew();
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             IconCache.Init();
             LeftPane.List.SmallImageList = IconCache.Small;
             LeftPane.List.LargeImageList = IconCache.Large;
             RightPane.List.SmallImageList = IconCache.Small;
             RightPane.List.LargeImageList = IconCache.Large;
+            Log.Info("[启动] 图标缓存 " + sw.ElapsedMilliseconds + " ms"); sw.Restart();
 
             BuildNavTree();
+            Log.Info("[启动] 导航树 " + sw.ElapsedMilliseconds + " ms"); sw.Restart();
             EnableTreeDoubleBuffer();
             ApplyThemeToAll();
+            Log.Info("[启动] 主题 " + sw.ElapsedMilliseconds + " ms"); sw.Restart();
 
             _rootSplit.Panel2Collapsed = !AppConfig.ShowFunctionPanel;
             _panesSplit.Panel2Collapsed = !AppConfig.ShowSecondPane;
@@ -3269,6 +3348,7 @@ namespace AfmEst
             BeginInvoke(new Action(delegate
             {
                 ApplySplitterPositions();
+                Log.Info("[启动] 进入首屏加载，已过 " + swAll.ElapsedMilliseconds + " ms"); sw.Restart();
                 string left = !string.IsNullOrEmpty(StartPath) ? StartPath : (AppConfig.RememberPath && Directory.Exists(AppConfig.LeftPath) ? AppConfig.LeftPath : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
                 if (File.Exists(left)) left = Path.GetDirectoryName(left);
                 LeftPane.Navigate(left);
@@ -3289,6 +3369,7 @@ namespace AfmEst
                 RightPane.ApplySortArrow();
                 UpdateStatus();
                 UpdateMenuChecks();
+                Log.Info("[启动] 两侧窗格加载完成 " + sw.ElapsedMilliseconds + " ms");
                 if (!string.IsNullOrEmpty(CrumbMenuPath)) LeftPane.CrumbMenuDemo(CrumbMenuPath, CrumbShotPath);
                 if (!string.IsNullOrEmpty(CrumbEditShot)) LeftPane.CrumbEditDemo(CrumbEditShot);
                 _preview.ShowPath(null);
@@ -3371,6 +3452,8 @@ namespace AfmEst
                 if (!string.IsNullOrEmpty(NavCheckPath)) { RunNavCheck(NavCheckPath); return; }
                 if (!string.IsNullOrEmpty(PropTestPath)) { RunPropTest(PropTestPath); return; }
                 if (!string.IsNullOrEmpty(DupTestPath)) { RunDupTest(DupTestPath); return; }
+                if (!string.IsNullOrEmpty(SongsTestPath)) { RunSongsTest(SongsTestPath); return; }
+                if (!string.IsNullOrEmpty(AiPlanText)) { RunAiPlanTest(AiPlanText); return; }
                 if (!string.IsNullOrEmpty(PropOpenPath)) { RunPropOpenTest(PropOpenPath); return; }
                 if (!string.IsNullOrEmpty(NavDropTarget)) { RunNavDropTest(); return; }
                 if (!string.IsNullOrEmpty(NavTestPath)) { RunNavTest(NavTestPath); return; }
@@ -3574,6 +3657,13 @@ namespace AfmEst
         void Tick()
         {
             DateTime now = DateTime.Now;
+            // 上一拍到现在明显超时 → 说明界面线程被什么东西卡住了，记一笔，便于排查“卡顿/未响应”
+            if (_lastTickAt != DateTime.MinValue)
+            {
+                double gap = (now - _lastTickAt).TotalSeconds;
+                if (gap > 2.5) Log.Warn("[卡顿] 界面线程阻塞约 " + gap.ToString("0.0") + " 秒");
+            }
+            _lastTickAt = now;
             string[] week = { "周日", "周一", "周二", "周三", "周四", "周五", "周六" };
             _lblClock.Text = now.ToString("MM-dd HH:mm:ss") + " " + week[(int)now.DayOfWeek].Replace("周", "");
             _lblClock.ToolTipText = now.ToString("yyyy-MM-dd HH:mm:ss") + " " + week[(int)now.DayOfWeek];
@@ -3617,8 +3707,32 @@ namespace AfmEst
         {
             var items = ActivePane.GetSelectedItems();
             _pendingPreview = items.Count == 1 ? items[0].FullPath : null;
+            // 预览标签没在看的时候不建预览器：以前每选中一个文件就建一个（音频还要解码、找歌词），
+            // 选中快的目录里会一直抢 UI 线程，表现为“卡顿/未响应”
+            if (!IsPreviewVisible())
+            {
+                _previewTimer.Stop();
+                return;
+            }
             _previewTimer.Stop();
             _previewTimer.Start();
+        }
+
+        bool IsPreviewVisible()
+        {
+            if (_tabPreview == null || _tabPreview.Page == null || !_tabPreview.Page.Visible) return false;
+            if (_rootSplit.Panel2Collapsed) return false;
+            if (_tabs != null && _tabs.SelectedTab != _tabPreview) return false;
+            return true;
+        }
+
+        // 切回预览标签时，把当前选中的文件补上预览
+        void RefreshPreviewIfVisible()
+        {
+            if (!IsPreviewVisible()) return;
+            var items = ActivePane.GetSelectedItems();
+            if (items.Count == 1) { _preview.ShowPath(items[0].FullPath); return; }
+            _preview.ShowPath(null);
         }
 
         // ------------------------------------------------------------ helpers
@@ -3888,6 +4002,17 @@ namespace AfmEst
             foreach (ListViewItem it in pane.List.Items) it.Selected = !it.Selected;
         }
 
+        // 焦点是否在可输入文字的控件上（要及时隔着几层容器往下找，
+            // 否则 AI 输入框里的 Ctrl+V 会被当成“粘贴文件”吃掉）
+        static bool IsEditingControl(Control c)
+        {
+            if (c == null) return false;
+            if (c is TextBoxBase || c is ComboBox) return true;
+            var cc = c as ContainerControl;
+            if (cc != null) return IsEditingControl(cc.ActiveControl);
+            return false;
+        }
+
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
             // F1 在任何地方都打开操作说明（菜单里的 F1 只是提示，WinForms 会把 F1 当帮助键吞掉，这里显式处理）
@@ -3897,7 +4022,7 @@ namespace AfmEst
                 using (var dlg = new HelpForm()) dlg.ShowDialog(this);
                 return true;
             }
-            bool editing = ActiveControl is TextBoxBase || ActiveControl is ComboBox || (ActiveControl != null && ActiveControl.Parent is TextBoxBase);
+            bool editing = IsEditingControl(ActiveControl);
             if (!editing)
             {
                 if (keyData == (Keys.Control | Keys.C)) { ActivePane.CopySelected(false); return true; }
