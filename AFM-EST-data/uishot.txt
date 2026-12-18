@@ -1,3 +1,0 @@
-﻿主窗口标题：AFM-EST 文件管理器 v1.1.0
-标题栏截图：title_version.png
-关于窗口截图：about.png
