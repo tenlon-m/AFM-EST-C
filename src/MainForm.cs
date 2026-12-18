@@ -440,6 +440,11 @@ namespace AfmEst
             file.DropDownItems.Add(MenuItem("退出", "Alt+F4", delegate { Close(); }));
 
             var edit = new ToolStripMenuItem("编辑(&E)");
+            _miUndo = MenuItem("撤销", "Ctrl+Z", delegate { DoUndo(); });
+            edit.DropDownItems.Add(_miUndo);
+            edit.DropDownOpening += delegate { UpdateUndoMenu(); };
+            edit.DropDownItems.Add(_miUndo);
+            edit.DropDownItems.Add(new ToolStripSeparator());
             edit.DropDownItems.Add(MenuItem("剪切", "Ctrl+X", delegate { ActivePane.CopySelected(true); }));
             edit.DropDownItems.Add(MenuItem("复制", "Ctrl+C", delegate { ActivePane.CopySelected(false); }));
             edit.DropDownItems.Add(MenuItem("粘贴", "Ctrl+V", delegate { ActivePane.Paste(); }));
@@ -1691,6 +1696,158 @@ namespace AfmEst
         // --ejectui：只读核对“弹出磁盘”的提示与刷新链路（模拟成功分支，不真弹用户的盘）
         public bool EjectUiTest;
 
+        // --undotest：真删真改真复制，再逐项按 Ctrl+Z，核对文件确实回到原样
+        public bool UndoTest;
+
+        void RunUndoTest()
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("撤销（Ctrl+Z）自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            string baseDir = Path.Combine(Path.GetTempPath(), "afm-undo-" + DateTime.Now.ToString("HHmmss"));
+            string work = Path.Combine(baseDir, "工作");
+            string dest = Path.Combine(baseDir, "目标");
+            try
+            {
+                Msg.Silent = true;
+                Msg.AutoYes = true;
+                TaskProgressForm.AutoRun = true;
+                Directory.CreateDirectory(work);
+                Directory.CreateDirectory(dest);
+                UndoStack.Clear();
+
+                // 1) 重命名 → 撤销应改回旧名
+                string oldName = Path.Combine(work, "旧名.txt");
+                string newName = Path.Combine(work, "新名.txt");
+                File.WriteAllText(oldName, "undo");
+                File.Move(oldName, newName);
+                UndoStack.Push(new RenameStep { OldPath = oldName, NewPath = newName });
+                string m;
+                bool ok = UndoStack.Undo(out m);
+                sb.AppendLine("1 重命名撤销：" + (ok && File.Exists(oldName) && !File.Exists(newName)) + "   " + m);
+
+                // 2) 新建文件夹（走真实 CreateFolder）→ 撤销应删掉
+                LeftPane.Navigate(work);
+                int before = LeftPane.TotalCount;
+                LeftPane.CreateFolder();
+                string created = Path.Combine(work, "新建文件夹");
+                bool made = Directory.Exists(created);
+                DoUndo();
+                sb.AppendLine("2 新建文件夹撤销：" + (made && !Directory.Exists(created)) + "   （先建了：" + made + "，撤销后还在：" + Directory.Exists(created) + "）");
+
+                // 3) 复制 → 撤销应删掉副本，源保留
+                string srcFile = Path.Combine(work, "复制源.txt");
+                File.WriteAllText(srcFile, "copy me");
+                LeftPane.DropToFolder(new[] { srcFile }, dest, false);
+                string copyDst = Path.Combine(dest, "复制源.txt");
+                bool copied = File.Exists(copyDst);
+                DoUndo();
+                sb.AppendLine("3 复制撤销：" + (copied && !File.Exists(copyDst) && File.Exists(srcFile)) + "   （先复制成功：" + copied + "，撤销后副本还在：" + File.Exists(copyDst) + "）");
+
+                // 4) 移动 → 撤销应移回原处
+                string moveSrc = Path.Combine(work, "移动源.txt");
+                File.WriteAllText(moveSrc, "move me");
+                LeftPane.DropToFolder(new[] { moveSrc }, dest, true);
+                bool moved = File.Exists(Path.Combine(dest, "移动源.txt")) && !File.Exists(moveSrc);
+                DoUndo();
+                sb.AppendLine("4 移动撤销：" + (moved && File.Exists(moveSrc)) + "   （先移动成功：" + moved + "，撤销后回到原处：" + File.Exists(moveSrc) + "）");
+
+                // 5) 删除到回收站 → 撤销应从回收站找回
+                string delFile = Path.Combine(work, "待删.txt");
+                File.WriteAllText(delFile, "delete me");
+                LeftPane.Navigate(work);
+                LeftPane.SelectByNameForTest("待删.txt");
+                LeftPane.DeleteSelected(false);
+                bool gone = !File.Exists(delFile);
+                DoUndo();
+                bool back = File.Exists(delFile);
+                sb.AppendLine("5 删除撤销：" + (gone && back) + "   （先删掉：" + gone + "，从回收站找回：" + back + "）");
+
+                sb.AppendLine();
+                sb.AppendLine("说明：删除撤销是把回收站里那份复制回原位，回收站里仍保留（确认无误后可自行清空）；"
+                            + "永久删除不记撤销；被覆盖过的文件不会被删，避免撤销反而丢数据。");
+            }
+            catch (Exception ex)
+            {
+                sb.AppendLine("自检异常：" + ex.GetType().Name + " " + ex.Message);
+            }
+            finally
+            {
+                Msg.Silent = false;
+                Msg.AutoYes = false;
+                TaskProgressForm.AutoRun = false;
+                try { Directory.Delete(baseDir, true); } catch { }
+            }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "undotest.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("[undotest] " + sb.ToString().Replace("\r\n", " "));
+        }
+
+        // --bigdir "<有几万个文件的目录>"：量“进入目录 → 全部显示”的耗时
+        public string BigDirPath;
+
+        // --pintest <文件或文件夹>：真在开始菜单建一个快捷方式、读回目标、再删掉
+        public string PinTestPath;
+
+        void RunPinTest()
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("固定到“开始”自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("系统版本：" + Environment.OSVersion.Version + "（按 Win11 处理：" + (Environment.OSVersion.Version.Build >= 22000) + "）");
+            string target = PinTestPath;
+            sb.AppendLine("目标：" + target + "（存在 " + (File.Exists(target) || Directory.Exists(target)) + "）");
+            try
+            {
+                string lnk1 = Shell.StartMenuShortcut(target);
+                string lnk2 = Shell.StartMenuShortcut(target);   // 再点一次应复用同一个
+                sb.AppendLine("快捷方式：" + lnk1);
+                sb.AppendLine("  文件已创建：" + File.Exists(lnk1));
+                sb.AppendLine("  重复点是否复用同一个：" + string.Equals(lnk1, lnk2, StringComparison.OrdinalIgnoreCase));
+                string back = null;
+                try
+                {
+                    Type t = Type.GetTypeFromProgID("WScript.Shell");
+                    object sh = Activator.CreateInstance(t);
+                    object sc = t.InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, sh, new object[] { lnk1 });
+                    back = Convert.ToString(sc.GetType().InvokeMember("TargetPath", System.Reflection.BindingFlags.GetProperty, null, sc, null));
+                }
+                catch { }
+                sb.AppendLine("  指回目标：" + string.Equals(back, target, StringComparison.OrdinalIgnoreCase) + "（" + back + "）");
+                sb.AppendLine("  所在目录：" + Path.GetDirectoryName(lnk1));
+                try { File.Delete(lnk1); sb.AppendLine("  已删除测试用的快捷方式"); } catch (Exception ex) { sb.AppendLine("  删除失败：" + ex.Message); }
+            }
+            catch (Exception ex) { sb.AppendLine("自检异常：" + ex.Message); }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "pintest.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("[pintest] " + sb.ToString().Replace("\r\n", " "));
+        }
+
+        void RunBigDirTest()
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("大目录加载自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            try
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                LeftPane.Navigate(BigDirPath);
+                long navMs = sw.ElapsedMilliseconds;
+                int total = LeftPane.TotalCount;
+                int firstShown = LeftPane.DisplayedCount;
+                long firstAt = sw.ElapsedMilliseconds;
+                long deadline = Environment.TickCount + 120000;
+                while (LeftPane.FillPending && Environment.TickCount < deadline)
+                {
+                    Application.DoEvents();
+                    System.Threading.Thread.Sleep(20);
+                }
+                sb.AppendLine("目录：" + BigDirPath);
+                sb.AppendLine("共 " + total + " 项");
+                sb.AppendLine("读完清单并显示第一批：约 " + firstAt + " ms（已画出 " + firstShown + " 行，此时就能正常点选/滚动）");
+                sb.AppendLine("全部 " + LeftPane.DisplayedCount + " 行画完总耗时：" + sw.ElapsedMilliseconds + " ms");
+                sb.AppendLine("说明：前 800 项先上屏，其余每 20ms 补 400 项，期间界面可正常操作。");
+            }
+            catch (Exception ex) { sb.AppendLine("自检异常：" + ex.Message); }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "bigdir.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("[bigdir] " + sb.ToString().Replace("\r\n", " "));
+        }
+
         void RunEjectUiTest()
         {
             var sb = new System.Text.StringBuilder();
@@ -2471,6 +2628,40 @@ namespace AfmEst
         }
 
         System.Windows.Forms.Timer _devTimer;
+        ToolStripMenuItem _miUndo;
+
+        // 撤销：把上一步“重命名/新建/复制/移动/删除”退回去，再刷新两窗格与导航
+        void DoUndo()
+        {
+            DoUndoCore();
+        }
+
+        // 供窗格右键菜单调用
+        public void DoUndoFromPane() { DoUndoCore(); }
+
+        void DoUndoCore()
+        {
+            string msg;
+            bool ok = UndoStack.Undo(out msg);
+            try
+            {
+                LeftPane.RefreshKeepView();
+                RightPane.RefreshKeepView();
+                BuildNavTree();
+                SyncNavSelection();
+            }
+            catch { }
+            if (ok) ShowStatusTip(msg, 8);
+            else Msg.Warn(msg);
+            UpdateUndoMenu();
+        }
+
+        void UpdateUndoMenu()        {
+            if (_miUndo == null) return;
+            bool has = UndoStack.CanUndo;
+            _miUndo.Enabled = has;
+            _miUndo.Text = has ? "撤销 " + UndoStack.TopText : "撤销（没有可撤销的操作）";
+        }
 
         protected override void WndProc(ref Message m)
         {
@@ -3937,6 +4128,9 @@ namespace AfmEst
                 if (DataCleanTest) { RunDataCleanTest(); return; }
                 if (!string.IsNullOrEmpty(NavEzPath)) { RunNavEzTest(); return; }
                 if (EjectUiTest) { RunEjectUiTest(); return; }
+                if (UndoTest) { RunUndoTest(); return; }
+                if (!string.IsNullOrEmpty(BigDirPath)) { RunBigDirTest(); return; }
+                if (!string.IsNullOrEmpty(PinTestPath)) { RunPinTest(); return; }
                 if (AiModelTest) { RunAiModelTest(); return; }
                 if (!string.IsNullOrEmpty(PropOpenPath)) { RunPropOpenTest(PropOpenPath); return; }
                 if (!string.IsNullOrEmpty(NavDropTarget)) { RunNavDropTest(); return; }
@@ -4513,6 +4707,7 @@ namespace AfmEst
             bool editing = IsEditingControl(ActiveControl);
             if (!editing)
             {
+                if (keyData == (Keys.Control | Keys.Z)) { DoUndo(); return true; }
                 if (keyData == (Keys.Control | Keys.C)) { ActivePane.CopySelected(false); return true; }
                 if (keyData == (Keys.Control | Keys.X)) { ActivePane.CopySelected(true); return true; }
                 if (keyData == (Keys.Control | Keys.V)) { ActivePane.Paste(); return true; }

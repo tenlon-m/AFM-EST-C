@@ -843,37 +843,66 @@ namespace AfmEst
             }
         }
 
+        // 大目录不再一次性塞进列表：先加前 800 项让界面立刻可用，其余每 30ms 追加 800 项。
+        // 排序、计数、预览都基于完整的 _items，列表只是逐步把行画出来。
+        const int FillFirst = 800;
+        const int FillBatch = 250;
+        System.Windows.Forms.Timer _fillTimer;
+        List<FileItem> _fillItems;
+        int _fillIndex;
+        List<string> _fillSelected;
+        string _fillFocused;
+        int _fillVersion;
+
         void ApplyItems(List<FileItem> items, List<string> selected, string focused)
         {
             _items = items;
             SortItems();
+            StopIncrementalFill();
+
             List.BeginUpdate();
             try
             {
                 List.Items.Clear();
-                foreach (ListViewGroup g in List.Groups) { }
                 List.Groups.Clear();
                 BuildGroups(items);
-                foreach (var f in items)
-                {
-                    var lvi = new ListViewItem(f.Name);
-                    lvi.Tag = f;
-                    string ip = string.IsNullOrEmpty(f.FullPath) ? f.Name : f.FullPath;
-                    lvi.ImageIndex = ip.StartsWith("::{", StringComparison.Ordinal)
-                        ? IconCache.NamespaceIndex(ip, false, f.IsDir)
-                        : IconCache.SmallIndex(ip, f.IsDir);
-                    lvi.SubItems.Add(f.Modified.Year > 1900 ? Fmt.DateTime2(f.Modified) : "");
-                    lvi.SubItems.Add(f.TypeName);
-                    lvi.SubItems.Add(f.IsDir ? (f.TypeName == "驱动器" && f.Size > 0 ? Fmt.Size(f.Size) : "") : Fmt.Size(f.Size));
-                    if (f.IsHidden) lvi.ForeColor = Theme.P.SubtleText;
-                    lvi.ToolTipText = f.IsDir ? f.FullPath : f.FullPath + "\n" + Fmt.Size(f.Size) + "  ·  " + Fmt.DateTime2(f.Modified);
-                    lvi.Group = GroupOf(f);
-                    List.Items.Add(lvi);
-                }
+                int first = Math.Min(items.Count, FillFirst);
+                for (int i = 0; i < first; i++) List.Items.Add(MakeListItem(items[i]));
             }
             finally { List.EndUpdate(); }
 
             ApplyViewMode();
+            RestoreSelection(selected, focused);
+            RaiseSelection();
+            UpdateCounts();
+
+            if (items.Count > FillFirst)
+            {
+                StartIncrementalFill(items, FillFirst, selected, focused);
+                if (StatusMessage != null)
+                    StatusMessage("正在加载 " + FillFirst + " / " + items.Count + " …（目录项很多，先显示前面这些）");
+            }
+        }
+
+        ListViewItem MakeListItem(FileItem f)
+        {
+            var lvi = new ListViewItem(f.Name);
+            lvi.Tag = f;
+            string ip = string.IsNullOrEmpty(f.FullPath) ? f.Name : f.FullPath;
+            lvi.ImageIndex = ip.StartsWith("::{", StringComparison.Ordinal)
+                ? IconCache.NamespaceIndex(ip, false, f.IsDir)
+                : IconCache.SmallIndex(ip, f.IsDir);
+            lvi.SubItems.Add(f.Modified.Year > 1900 ? Fmt.DateTime2(f.Modified) : "");
+            lvi.SubItems.Add(f.TypeName);
+            lvi.SubItems.Add(f.IsDir ? (f.TypeName == "驱动器" && f.Size > 0 ? Fmt.Size(f.Size) : "") : Fmt.Size(f.Size));
+            if (f.IsHidden) lvi.ForeColor = Theme.P.SubtleText;
+            lvi.ToolTipText = f.IsDir ? f.FullPath : f.FullPath + "\n" + Fmt.Size(f.Size) + "  ·  " + Fmt.DateTime2(f.Modified);
+            lvi.Group = GroupOf(f);
+            return lvi;
+        }
+
+        void RestoreSelection(List<string> selected, string focused)
+        {
             if (selected != null && selected.Count > 0)
             {
                 var set = new HashSet<string>(selected, StringComparer.OrdinalIgnoreCase);
@@ -884,8 +913,53 @@ namespace AfmEst
                 }
             }
             if (focused != null) SelectPath(focused);
-            RaiseSelection();
+        }
+
+        void StartIncrementalFill(List<FileItem> items, int start, List<string> selected, string focused)
+        {
+            _fillItems = items;
+            _fillIndex = start;
+            _fillSelected = selected;
+            _fillFocused = focused;
+            _fillVersion = _loadVersion;
+            if (_fillTimer == null)
+            {
+                _fillTimer = new System.Windows.Forms.Timer { Interval = 15 };
+                _fillTimer.Tick += OnFillTick;
+            }
+            _fillTimer.Start();
+        }
+
+        void StopIncrementalFill()
+        {
+            if (_fillTimer != null) _fillTimer.Stop();
+            _fillItems = null;
+            _fillIndex = 0;
+        }
+
+        void OnFillTick(object sender, EventArgs e)
+        {
+            // 期间又切了目录，直接放弃这次续填
+            if (_fillItems == null || _fillVersion != _loadVersion) { StopIncrementalFill(); return; }
+            try
+            {
+                List.BeginUpdate();
+                int end = Math.Min(_fillItems.Count, _fillIndex + FillBatch);
+                for (; _fillIndex < end; _fillIndex++) List.Items.Add(MakeListItem(_fillItems[_fillIndex]));
+            }
+            catch (Exception ex) { Log.Warn("续填列表失败: " + ex.Message); StopIncrementalFill(); return; }
+            finally { try { List.EndUpdate(); } catch { } }
+
+            if (_fillIndex < _fillItems.Count)
+            {
+                if (StatusMessage != null) StatusMessage("正在加载 " + _fillIndex + " / " + _fillItems.Count + " …（" + (_fillIndex * 100 / Math.Max(1, _fillItems.Count)) + "%）");
+                return;
+            }
+            _fillTimer.Stop();
+            RestoreSelection(_fillSelected, _fillFocused);
             UpdateCounts();
+            if (AppConfig.ViewMode == "thumb") StartThumbnails();   // 缩略图等行都加完再取
+            _fillItems = null;
         }
 
         void UpdateCounts()
@@ -1734,6 +1808,7 @@ namespace AfmEst
                 if (f.IsDir) Directory.Move(f.FullPath, target);
                 else File.Move(f.FullPath, target);
                 Log.Info("重命名: " + f.FullPath + " -> " + target);
+                UndoStack.Push(new RenameStep { OldPath = f.FullPath, NewPath = target });
                 BeginInvoke(new Action(delegate { RefreshAndNotify(); SelectPath(target); }));
             }
             catch (Exception ex)
@@ -1751,6 +1826,7 @@ namespace AfmEst
             {
                 string target = FsUtil.UniquePath(_path, "新建文件夹", true);
                 Directory.CreateDirectory(target);
+                UndoStack.Push(new NewItemStep { Path = target, IsDir = true });
                 RefreshAndNotify();
                 SelectPath(target);
                 foreach (ListViewItem it in List.SelectedItems) { List.LabelEdit = true; _renaming = true; it.BeginEdit(); }
@@ -1768,6 +1844,7 @@ namespace AfmEst
                 string target = Path.Combine(_path, FsUtil.SafeFileName(name));
                 if (File.Exists(target) || Directory.Exists(target)) { Msg.Warn("已存在同名文件。"); return; }
                 File.WriteAllText(target, "");
+                UndoStack.Push(new NewItemStep { Path = target, IsDir = false });
                 RefreshAndNotify();
                 SelectPath(target);
             }
@@ -1825,6 +1902,7 @@ namespace AfmEst
             var paths = items.Select(x => x.FullPath).ToArray();
             try
             {
+                bool recycled = false;
                 if (permanent) FsUtil.DeletePermanent(paths);
                 else
                 {
@@ -1833,7 +1911,10 @@ namespace AfmEst
                         if (Msg.YesNo("无法移到回收站（可能是网络位置或权限限制）。\n是否永久删除？"))
                             FsUtil.DeletePermanent(paths);
                     }
+                    else recycled = true;
                 }
+                // 永久删除无法撤销，所以只有进了回收站的那次才记一条
+                if (recycled) UndoStack.Push(new RecycleStep { Paths = new List<string>(paths) });
                 RefreshAndNotify();
             }
             catch (Exception ex) { Msg.Error(Msg.Friendly(ex, "删除")); }
@@ -2001,6 +2082,11 @@ namespace AfmEst
             DoDrop(files, destFolder, move);
         }
 
+        // 自检用：目录项总数 / 列表里已画出的行数（大目录分批填充时两者会短暂不同）
+        public int TotalCount { get { return _items == null ? 0 : _items.Count; } }
+        public int DisplayedCount { get { return List.Items.Count; } }
+        public bool FillPending { get { return _fillItems != null && _fillTimer != null && _fillTimer.Enabled; } }
+
         // 拖到导航节点上松手：在鼠标位置给一次“复制到 / 移动到”的选择（与窗格内拖放一致）
         public void ShowDropChoiceAt(Point screenPoint, string[] files, string destFolder)
         {
@@ -2153,6 +2239,12 @@ namespace AfmEst
 
             if (items.Count == 0)
             {
+                AddMenuItem(menu, UndoStack.CanUndo ? "撤销 " + UndoStack.TopText : "撤销", delegate
+                {
+                    var f = FindForm() as MainForm;
+                    if (f != null) f.DoUndoFromPane();
+                }, UndoStack.CanUndo, false, "Ctrl+Z");
+                menu.Items.Add(new ToolStripSeparator());
                 AddMenuItem(menu, "刷新", delegate { Refresh2(); });
                 AddMenuItem(menu, "粘贴", delegate { Paste(); }, ClipboardFiles.HasFiles);
                 menu.Items.Add(new ToolStripSeparator());
@@ -2236,8 +2328,8 @@ namespace AfmEst
                     sendTo.DropDownItems.Add(fav, null, delegate { FileOps.Transfer(this, items.Select(x => x.FullPath).ToArray(), fav, false); });
                 menu.Items.Add(sendTo);
 
-                // 固定到“开始”屏幕：用系统自身动词，行为与资源管理器一致
-                AddMenuItem(menu, "固定到“开始”屏幕", delegate { Shell.PinToStart(FindForm(), items[0].FullPath); }, items.Count == 1);
+                // 固定到“开始”：放一个开始菜单快捷方式（Win11 已无“一键固定”动词，系统右键项也被移除）
+                AddMenuItem(menu, "固定到“开始”", delegate { Shell.PinToStart(FindForm(), items[0].FullPath); }, items.Count == 1);
 
                 AddMenuItem(menu, "复制路径", delegate { Shell.CopyText(string.Join("\r\n", items.Select(x => x.FullPath))); });
                 AddMenuItem(menu, "复制文件名", delegate { Shell.CopyText(string.Join("\r\n", items.Select(x => x.Name))); });

@@ -814,15 +814,105 @@ namespace AfmEst
             }
         }
 
-        // 右键“固定到开始屏幕”：交给系统自身的动词完成，和资源管理器行为一致
+        // 右键“固定到“开始””：Win11 已删掉 pintostartscreen 动词（调用不报错但毫无效果），
+        // 所以这里始终在开始菜单 Programs 下放一个快捷方式（开始菜单“所有应用”里立刻能看到），
+        // Win10 再额外试一次系统动词，能真正进磁贴就更好。
         public static bool PinToStart(IWin32Window owner, string path)
         {
-            if (InvokeShellVerb(path, "pintostartscreen")) return true;
-            if (InvokeShellVerb(path, "PinToStartScreen")) return true;
-            Msg.Warn("没能把“" + Path.GetFileName(path.TrimEnd('\\')) + "”固定到“开始”屏幕。\n\n" +
-                     "系统只允许固定应用、快捷方式和文件夹；系统文件、网络位置和部分受保护项目不支持。\n" +
-                     "可以先用「发送到 → 桌面快捷方式」生成快捷方式，再对快捷方式固定。");
-            return false;
+            string name = Path.GetFileName(path.TrimEnd('\\'));
+            string lnk;
+            try { lnk = StartMenuShortcut(path); }
+            catch (Exception ex)
+            {
+                Msg.Warn("没能把“" + name + "”放进开始菜单。\n\n" + ex.Message);
+                return false;
+            }
+
+            bool win11 = Environment.OSVersion.Version.Build >= 22000;
+            if (!win11)
+            {
+                if (InvokeShellVerb(lnk, "pintostartscreen") || InvokeShellVerb(lnk, "PinToStartScreen"))
+                {
+                    Msg.Info("已把“" + name + "”固定到“开始”屏幕。");
+                    return true;
+                }
+            }
+
+            Msg.Info("已把“" + name + "”放进开始菜单的“所有应用”。\n\n"
+                     + "下一步：打开开始菜单 → 点右上角「所有应用」→ 找到“" + Path.GetFileNameWithoutExtension(lnk) + "”"
+                     + " → 右键 → 固定到“开始”。\n\n"
+                     + "（Windows 11 不再提供“一键固定到开始”的程序接口，资源管理器的这个右键项也已经被系统移除；"
+                     + "快捷方式已放好，所以只用做一次右键。）\n\n位置：" + lnk);
+            return true;
+        }
+
+        /// <summary>在开始菜单 Programs 下创建指向目标的快捷方式（同名已存在则复用），返回 lnk 路径。</summary>
+        public static string StartMenuShortcut(string target)
+        {
+            string programs = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                                           @"Microsoft\Windows\Start Menu\Programs");
+            Directory.CreateDirectory(programs);
+            string baseName = Path.GetFileNameWithoutExtension(target.TrimEnd('\\'));
+            if (string.IsNullOrEmpty(baseName)) baseName = "快捷方式";
+            string lnk = Path.Combine(programs, baseName + ".lnk");
+            // 已经有一个指向同一目标的快捷方式就复用，避免每次点都多一个 (2)
+            if (File.Exists(lnk))
+            {
+                string exist = ReadLnkTarget(lnk);
+                if (string.Equals(exist, target, StringComparison.OrdinalIgnoreCase)) return lnk;
+            }
+            int n = 2;
+            while (File.Exists(lnk) && n < 1000)
+            {
+                lnk = Path.Combine(programs, baseName + " (" + n + ").lnk");
+                n++;
+            }
+            CreateShortcut(lnk, target);
+            return lnk;
+        }
+
+        static string ReadLnkTarget(string lnk)
+        {
+            object shell = null, sc = null;
+            try
+            {
+                Type t = Type.GetTypeFromProgID("WScript.Shell");
+                if (t == null) return null;
+                shell = Activator.CreateInstance(t);
+                sc = t.InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { lnk });
+                object v = sc.GetType().InvokeMember("TargetPath", System.Reflection.BindingFlags.GetProperty, null, sc, null);
+                return Convert.ToString(v);
+            }
+            catch { return null; }
+            finally
+            {
+                if (sc != null) { try { Marshal.ReleaseComObject(sc); } catch { } }
+                if (shell != null) { try { Marshal.ReleaseComObject(shell); } catch { } }
+            }
+        }
+
+        static void CreateShortcut(string lnkPath, string target)
+        {
+            Type t = Type.GetTypeFromProgID("WScript.Shell");
+            if (t == null) throw new InvalidOperationException("系统缺少 WScript.Shell 组件，无法创建快捷方式。");
+            object shell = Activator.CreateInstance(t);
+            object sc = null;
+            try
+            {
+                sc = t.InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, shell, new object[] { lnkPath });
+                if (sc == null) throw new InvalidOperationException("创建快捷方式对象失败。");
+                Type st = sc.GetType();
+                st.InvokeMember("TargetPath", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { target });
+                string work = Directory.Exists(target) ? target : Path.GetDirectoryName(target);
+                if (!string.IsNullOrEmpty(work)) st.InvokeMember("WorkingDirectory", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { work });
+                st.InvokeMember("Description", System.Reflection.BindingFlags.SetProperty, null, sc, new object[] { Path.GetFileName(target.TrimEnd('\\')) });
+                st.InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, sc, null);
+            }
+            finally
+            {
+                if (sc != null) { try { Marshal.ReleaseComObject(sc); } catch { } }
+                try { Marshal.ReleaseComObject(shell); } catch { }
+            }
         }
 
         // 右键“发送到 → 桌面快捷方式”：在桌面生成 .lnk，重名自动加序号

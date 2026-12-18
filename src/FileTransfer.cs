@@ -563,6 +563,10 @@ namespace AfmEst
             };
 
             form.ShowDialog(owner);
+
+            // 有真落地的文件才记一条撤销；用户可以用 Ctrl+Z 整组退回去
+            if (state.Done.Count > 0 || state.CreatedDirs.Count > 0)
+                UndoStack.Push(new TransferStep { Move = move, Items = state.Done, CreatedDirs = state.CreatedDirs });
         }
 
         class XferState
@@ -578,6 +582,8 @@ namespace AfmEst
             public ConflictAction AllAction = ConflictAction.Skip;
             public bool AllSetDir;                    // 文件夹冲突的“全部应用”（与文件分开，比照资源管理器）
             public ConflictAction AllActionDir = ConflictAction.Skip;
+            public List<XferItem> Done = new List<XferItem>();   // 真落地的文件，供 Ctrl+Z 撤销
+            public List<string> CreatedDirs = new List<string>();
         }
 
         static void CopyDirectory(XferState st, string srcDir, string dstDir)
@@ -585,7 +591,8 @@ namespace AfmEst
             var p = st.Progress;
             if (p.Cts.IsCancellationRequested) { st.Canceled = true; throw new OperationCanceledException(); }
 
-            if (Directory.Exists(dstDir))
+            bool dstExisted = Directory.Exists(dstDir);
+            if (dstExisted)
             {
                 ConflictAction dact = st.AllSetDir ? st.AllActionDir : AskConflict(st, srcDir, dstDir, true);
                 if (dact == ConflictAction.Cancel) { st.Canceled = true; p.Cts.Cancel(); throw new OperationCanceledException(); }
@@ -599,10 +606,14 @@ namespace AfmEst
                     return;
                 }
                 if (dact == ConflictAction.KeepBoth)
+                {
                     dstDir = FsUtil.UniquePath(Path.GetDirectoryName(dstDir), Path.GetFileName(dstDir), true);
+                    dstExisted = Directory.Exists(dstDir);
+                }
             }
 
             Directory.CreateDirectory(dstDir);
+            if (!dstExisted) st.CreatedDirs.Add(dstDir);
             p.SetCurrentFolder(dstDir);
             foreach (string f in Directory.GetFiles(srcDir))
             {
@@ -644,6 +655,7 @@ namespace AfmEst
             }
             catch { }
             bool exists = File.Exists(dst);
+            bool replaced = false;
             if (exists)
             {
                 ConflictAction act = st.AllSet ? st.AllAction : AskConflict(st, src, dst);
@@ -661,7 +673,7 @@ namespace AfmEst
                     target = FsUtil.UniquePath(Path.GetDirectoryName(dst), Path.GetFileName(dst), false);
                 else
                 {
-                    try { File.SetAttributes(dst, FileAttributes.Normal); File.Delete(dst); }
+                    try { File.SetAttributes(dst, FileAttributes.Normal); File.Delete(dst); replaced = true; }
                     catch (Exception ex) { Log.Warn("删除目标失败 " + dst + " : " + ex.Message); throw; }
                 }
             }
@@ -679,6 +691,7 @@ namespace AfmEst
                     p.SetFile(src, size);
                     p.AddFileBytes(size);
                     p.AddFileDone();
+                    st.Done.Add(new XferItem { Src = src, Dst = target, Replaced = false });
                     return;
                 }
 
@@ -702,6 +715,9 @@ namespace AfmEst
                 catch { }
                 if (st.Move) { try { File.Delete(src); } catch (Exception ex) { st.Failed++; Log.Warn("删除源文件失败 " + src + " : " + ex.Message); } }
                 p.AddFileDone();
+                long len = 0; DateTime writ = DateTime.MinValue;
+                try { var fi = new FileInfo(target); len = fi.Length; writ = fi.LastWriteTimeUtc; } catch { }
+                st.Done.Add(new XferItem { Src = src, Dst = target, Replaced = replaced, Length = len, WrittenUtc = writ });
             }
             catch (OperationCanceledException)
             {

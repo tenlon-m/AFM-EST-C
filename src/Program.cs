@@ -76,6 +76,7 @@ namespace AfmEst
                 if (args.Any(a => string.Equals(a, "--dataclean", StringComparison.OrdinalIgnoreCase))) form.DataCleanTest = true;
                 if (args.Any(a => string.Equals(a, "--aimodeltest", StringComparison.OrdinalIgnoreCase))) form.AiModelTest = true;
                 if (args.Any(a => string.Equals(a, "--ejectui", StringComparison.OrdinalIgnoreCase))) form.EjectUiTest = true;
+                if (args.Any(a => string.Equals(a, "--undotest", StringComparison.OrdinalIgnoreCase))) form.UndoTest = true;
                 for (int i = 0; i < args.Length - 1; i++)
                 {
                     if (string.Equals(args[i], "--aicmd", StringComparison.OrdinalIgnoreCase))
@@ -107,6 +108,8 @@ namespace AfmEst
                     if (string.Equals(args[i], "--navcheck", StringComparison.OrdinalIgnoreCase)) form.NavCheckPath = args[i + 1];
                     if (string.Equals(args[i], "--proptest", StringComparison.OrdinalIgnoreCase)) form.PropTestPath = args[i + 1];
                     if (string.Equals(args[i], "--navez", StringComparison.OrdinalIgnoreCase)) form.NavEzPath = args[i + 1];
+                    if (string.Equals(args[i], "--bigdir", StringComparison.OrdinalIgnoreCase)) form.BigDirPath = args[i + 1];
+                    if (string.Equals(args[i], "--pintest", StringComparison.OrdinalIgnoreCase)) form.PinTestPath = args[i + 1];
                     if (string.Equals(args[i], "--duptest", StringComparison.OrdinalIgnoreCase)) form.DupTestPath = args[i + 1];
                     if (string.Equals(args[i], "--songstest", StringComparison.OrdinalIgnoreCase)) form.SongsTestPath = args[i + 1];
                     if (string.Equals(args[i], "--aiplan", StringComparison.OrdinalIgnoreCase)) form.AiPlanText = args[i + 1];
