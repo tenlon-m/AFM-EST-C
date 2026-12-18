@@ -84,6 +84,9 @@ namespace AfmEst
                 if (args.Any(a => string.Equals(a, "--dctest", StringComparison.OrdinalIgnoreCase))) form.DcTest = true;
                 if (args.Any(a => string.Equals(a, "--updatetest", StringComparison.OrdinalIgnoreCase))) form.UpdateTest = true;
                 if (args.Any(a => string.Equals(a, "--uishot", StringComparison.OrdinalIgnoreCase))) form.UiShot = true;
+                if (args.Any(a => string.Equals(a, "--probeui", StringComparison.OrdinalIgnoreCase))) form.ProbeUiShot = true;
+                if (args.Any(a => string.Equals(a, "--emptyflow", StringComparison.OrdinalIgnoreCase))) form.EmptyFlowTest = true;
+                if (args.Any(a => string.Equals(a, "--probetime", StringComparison.OrdinalIgnoreCase))) form.ProbeTest = true;
                 if (args.Any(a => string.Equals(a, "--updateapply", StringComparison.OrdinalIgnoreCase))) form.UpdateApply = true;
                 for (int i = 0; i < args.Length - 1; i++)
                 {

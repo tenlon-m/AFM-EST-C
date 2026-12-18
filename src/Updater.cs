@@ -12,7 +12,7 @@ namespace AfmEst
     /// <summary>程序版本与发布信息（在线更新按 version.txt 比对）。</summary>
     public static class AppInfo
     {
-        public const string Version = "1.1.0";
+        public const string Version = "1.1.1";
         public const string RepoOwner = "tenlon-m";
         public const string RepoName = "AFM-EST-C";
         public const string RepoUrl = "https://github.com/tenlon-m/AFM-EST-C";

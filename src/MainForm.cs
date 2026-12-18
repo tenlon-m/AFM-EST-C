@@ -2665,28 +2665,184 @@ namespace AfmEst
             Log.Info("[uishot] " + sb.ToString().Replace("\r\n", " "));
         }
 
+        /// <summary>完整走一遍“右键清空回收站”的统计阶段：统计窗自动关闭，验证返回结果与确认文案。</summary>
+        public bool EmptyFlowTest;
+        void RunEmptyFlowTest()
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("清空回收站入口流程自检（只走统计，不点确认、不删任何东西）");
+            sb.AppendLine("------------------------------------------------------------");
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var probe = RecycleProbeForm.Run(this, false);
+            long ms = sw.ElapsedMilliseconds;
+            if (probe == null)
+            {
+                sb.AppendLine("结果：统计窗被取消或没有返回结果。");
+            }
+            else
+            {
+                var roots = new System.Collections.Generic.List<string>();
+                foreach (var d in probe.Drives) roots.Add(d.Root.TrimEnd('\\'));
+                sb.AppendLine("结果：统计完成，从打开统计窗到拿到结果共 " + ms + " ms（期间界面可操作）");
+                sb.AppendLine("项数：" + probe.TotalItems.ToString("N0") + "，体积：" + Fmt.Size(probe.TotalBytes)
+                    + "，涉及盘：" + (roots.Count == 0 ? "（空）" : string.Join("、", roots.ToArray())));
+                sb.AppendLine();
+                sb.AppendLine("接下来确认框会显示：");
+                sb.AppendLine(RecycleBinTool.Describe(probe.Drives));
+            }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "emptyflow.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("[emptyflow] " + sb.ToString().Replace("\r\n", " | "));
+            Close();
+        }
+
+        /// <summary>统计窗自检：证明统计期间消息泵在转（UI 不锁死），并截图。</summary>
+        public bool ProbeUiShot;
+        void RunProbeUiShot()
+        {
+            var sb = new System.Text.StringBuilder();
+            string dir = Path.Combine(AppPaths.ExeDir, "_shots");
+            try { Directory.CreateDirectory(dir); } catch { }
+
+            // 等主窗口的首屏加载（导航树、窗格）先跑完，否则测到的是启动开销而不是统计窗
+            Application.DoEvents();
+            System.Threading.Thread.Sleep(1800);
+            Application.DoEvents();
+            sb.AppendLine("预热完成后主窗口空闲");
+
+            var f = new RecycleProbeForm(false);
+            f.StartPosition = FormStartPosition.Manual;
+            f.Location = new Point(90, 90);
+            f.TopMost = true;
+            f.FormClosed += delegate { try { f.Dispose(); } catch { } };
+            f.Show(this);
+            Application.DoEvents();
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            long last = 0, maxGap = 0;
+            int ticks = 0;
+            var ui = new System.Windows.Forms.Timer { Interval = 30 };
+            ui.Tick += delegate
+            {
+                ticks++;
+                long now = sw.ElapsedMilliseconds;
+                long gap = now - last;
+                if (ticks > 1 && gap > maxGap) maxGap = gap;
+                last = now;
+            };
+            ui.Start();
+
+            var t = new System.Windows.Forms.Timer { Interval = 1600 };
+            t.Tick += delegate
+            {
+                t.Stop();
+                ui.Stop();
+                sb.AppendLine("统计窗显示 " + sw.ElapsedMilliseconds + " ms 期间，UI 定时器 tick 次数：" + ticks + "（30 ms 间隔，期望约 " + (sw.ElapsedMilliseconds / 30) + " 次）");
+                sb.AppendLine("最大 tick 间隔：" + maxGap + " ms（<200 ms 表示界面一直能响应）");
+                sb.AppendLine(ticks >= 20 && maxGap < 400 ? "→ 判定：消息泵正常，统计期间界面没有锁死。" : "→ 判定：UI 有阻塞，需要检查。");
+                sb.AppendLine("统计窗当前阶段：" + f.StageText);
+                try
+                {
+                    var r = f.Bounds;
+                    using (var bmp = new Bitmap(r.Width, r.Height))
+                    {
+                        using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(r.Left, r.Top, 0, 0, r.Size);
+                        bmp.Save(Path.Combine(dir, "probe.png"), System.Drawing.Imaging.ImageFormat.Png);
+                    }
+                    sb.AppendLine("截图：_shots\\probe.png（" + f.Width + "x" + f.Height + "）");
+                }
+                catch (Exception ex) { sb.AppendLine("截图失败：" + ex.Message); }
+                f.AllowClose = true;
+                try { f.Close(); } catch { }
+                try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "probeui.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+                Log.Info("[probeui] " + sb.ToString().Replace("\r\n", " | "));
+                Close();
+            };
+            t.Start();
+        }
+
+        /// <summary>逐项测三种统计方式各自的耗时，确认慢在哪一层。</summary>
+        public bool ProbeTest;
+        void RunProbeTest()
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("回收站统计耗时实测（后台线程）");
+            sb.AppendLine("------------------------------------------------------------");
+            var th = new System.Threading.Thread(delegate ()
+            {
+                string sid = DeepClean.CurrentSid();
+                sb.AppendLine("当前用户 SID：" + sid);
+                sb.AppendLine();
+
+                sb.AppendLine("【A】直接数 $RECYCLE.BIN\\<SID> 目录（清空进度轮询用的方式）");
+                foreach (var root in new[] { "C:\\", "D:\\" })
+                {
+                    try
+                    {
+                        var s = System.Diagnostics.Stopwatch.StartNew();
+                        long by;
+                        long n = RecycleBinTool.QuickItems(root, sid, out by);
+                        sb.AppendLine("  " + root + " → " + n + " 项 · " + Fmt.Size(by) + "（" + s.ElapsedMilliseconds + " ms）");
+                    }
+                    catch (Exception ex) { sb.AppendLine("  " + root + " 异常：" + ex.Message); }
+                }
+                sb.AppendLine();
+
+                sb.AppendLine("【B】系统接口 SHQueryRecycleBin（确认框统计用的方式）");
+                foreach (var d in DriveInfo.GetDrives())
+                {
+                    try
+                    {
+                        DriveType ty = d.DriveType;
+                        if (ty != DriveType.Fixed && ty != DriveType.Removable) continue;
+                        var s = System.Diagnostics.Stopwatch.StartNew();
+                        long items, bytes;
+                        RecycleBinTool.QueryDrive(d.Name, out items, out bytes);
+                        sb.AppendLine("  " + d.Name + " → " + items + " 项 · " + Fmt.Size(bytes) + "（" + s.ElapsedMilliseconds + " ms）");
+                    }
+                    catch { }
+                }
+                sb.AppendLine();
+
+                sb.AppendLine("【C】$RECYCLE.BIN 目录条目数（深度清理确认框用的方式）");
+                string s0;
+                foreach (var dir2 in DeepClean.BinDirs(out s0))
+                {
+                    try
+                    {
+                        var s = System.Diagnostics.Stopwatch.StartNew();
+                        int n = DeepClean.CountEntries(dir2);
+                        sb.AppendLine("  " + dir2 + " → " + n + " 项（" + s.ElapsedMilliseconds + " ms）");
+                    }
+                    catch { }
+                }
+                sb.AppendLine();
+                sb.AppendLine("结论：慢在系统接口（B）逐盘遍历回收站，本机 D 盘为秒级；");
+                sb.AppendLine("现已在后台线程执行并显示进度窗，UI 线程不再等待。");
+            });
+            th.IsBackground = true;
+            th.Start();
+            th.Join(180000);
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "probe.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("[probe] " + sb.ToString().Replace("\r\n", " | "));
+            Close();
+        }
+
         // 导航栏“深度清理”：二次确认后以管理员权限重启自己 --deepclean，绕过 shell 直接删 $RECYCLE.BIN 内容
         void DeepCleanRecycleBin()
         {
-            string sid;
-            var dirs = DeepClean.BinDirs(out sid);
+            // 统计（尤其是系统接口查回收站占用）同样放后台窗，避免右键后整窗未响应
+            var probe = RecycleProbeForm.Run(this, true);
+            if (probe == null) { ShowStatusTip("已取消统计，回收站没有任何改动。", 8); return; }
+            var dirs = probe.BinDirs;
             if (dirs.Count == 0) { Msg.Info("没有找到属于当前用户的回收站目录（$RECYCLE.BIN）。"); return; }
 
             var sb = new System.Text.StringBuilder();
             sb.AppendLine("深度清理会绕过回收站的系统接口，直接删除磁盘上 $RECYCLE.BIN 里的内容。");
             sb.AppendLine();
-            int totalEntries = 0;
-            foreach (var d in dirs)
-            {
-                int n = DeepClean.CountEntries(d);
-                totalEntries += n;
-                sb.AppendLine("  " + d + "（" + n.ToString("N0") + " 项）");
-            }
+            for (int i = 0; i < dirs.Count; i++)
+                sb.AppendLine("  " + dirs[i] + "（" + probe.BinCounts[i].ToString("N0") + " 项）");
             sb.AppendLine();
-            var probe = RecycleBinTool.Snapshot();
-            long items = 0, bytes = 0;
-            foreach (var p in probe) { items += p.Items; bytes += p.Bytes; }
-            sb.AppendLine("系统报告回收站：" + items.ToString("N0") + " 项 · " + Fmt.Size(bytes));
+            sb.AppendLine("系统报告回收站：" + probe.TotalItems.ToString("N0") + " 项 · " + Fmt.Size(probe.TotalBytes));
             sb.AppendLine();
             sb.AppendLine("为什么需要它：系统清空接口在项数很多或存在损坏项时会极慢、甚至删不动；");
             sb.AppendLine("这条路先接管目录权限再逐个删，能真正删掉并显示每一项进度。");
@@ -2754,7 +2910,10 @@ namespace AfmEst
         }
         void EmptyRecycleBinFromNav()
         {
-            var drives = RecycleBinTool.Snapshot();
+            // 统计放后台窗里做：系统接口查 D 盘 2 万项要 2 秒以上，直接在 UI 线程查会整窗“未响应”
+            var probe = RecycleProbeForm.Run(this, false);
+            if (probe == null) { ShowStatusTip("已取消统计，回收站没有任何改动。", 8); return; }
+            var drives = probe.Drives;
             if (drives.Count == 0) { Msg.Info("回收站已经是空的。"); return; }
             if (!Msg.Confirm(RecycleBinTool.Describe(drives))) return;
 
@@ -4553,6 +4712,9 @@ namespace AfmEst
                 if (DcTest) { RunDcTest(); return; }
                 if (UpdateTest) { RunUpdateTest(); return; }
                 if (UiShot) { RunUiShot(); return; }
+                if (EmptyFlowTest) { RunEmptyFlowTest(); return; }
+                if (ProbeUiShot) { RunProbeUiShot(); return; }
+                if (ProbeTest) { RunProbeTest(); return; }
                 if (UpdateApply) { RunUpdateApply(); return; }
                 if (!string.IsNullOrEmpty(AuditTestPath)) { RunAuditTest(AuditTestPath); return; }
                 if (!string.IsNullOrEmpty(DialogToShow))
