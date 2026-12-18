@@ -2574,6 +2574,97 @@ namespace AfmEst
             foreach (Control ch in c.Controls) CollectTexts(ch, outList);
         }
 
+        // --updateapply：端到端演练自动更新（远端有新版就直接下载替换并重启，不做二次确认）
+        public bool UpdateApply;
+
+        void RunUpdateApply()
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("自动更新演练  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("当前版本：" + AppInfo.Version);
+            sb.AppendLine("当前 exe：" + Application.ExecutablePath + "（" + new FileInfo(Application.ExecutablePath).Length + " 字节）");
+            try
+            {
+                string remote = Updater.RemoteVersion(20000);
+                sb.AppendLine("远端版本：" + remote);
+                if (AppInfo.CompareVersion(remote, AppInfo.Version) <= 0)
+                {
+                    sb.AppendLine("远端不比本地新，跳过下载。");
+                }
+                else
+                {
+                    string tmp = Path.Combine(AppPaths.ExeDir, "AFM-EST.update.exe");
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    Updater.DownloadExe(tmp, 120000, null);
+                    sw.Stop();
+                    sb.AppendLine("下载完成：" + tmp + "（" + new FileInfo(tmp).Length + " 字节，" + sw.ElapsedMilliseconds + " ms）");
+                    string bat;
+                    Updater.ApplyAndRestart(tmp, out bat);
+                    sb.AppendLine("更新脚本：" + bat);
+                    sb.AppendLine("脚本内容：");
+                    try { sb.AppendLine(File.ReadAllText(bat)); } catch { }
+                    try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "updateapply.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+                    Updater.RunBatch(bat);
+                    Application.Exit();
+                    return;
+                }
+            }
+            catch (Exception ex) { sb.AppendLine("失败：" + ex.Message); }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "updateapply.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("[updateapply] " + sb.ToString().Replace("\r\n", " "));
+        }
+
+        // --uishot：截标题栏（版本号）与关于窗口，供人工核对排版
+        public bool UiShot;
+
+        void RunUiShot()
+        {
+            var sb = new System.Text.StringBuilder();
+            string dir = Path.Combine(AppPaths.ExeDir, "_shots");
+            try { Directory.CreateDirectory(dir); } catch { }
+            System.Threading.Thread.Sleep(700);
+            Application.DoEvents();
+            sb.AppendLine("主窗口标题：" + Text);
+            try
+            {
+                var r1 = new Rectangle(Left, Top, Width, 36);
+                using (var bmp = new Bitmap(r1.Width, r1.Height))
+                {
+                    using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(r1.Left, r1.Top, 0, 0, r1.Size);
+                    bmp.Save(Path.Combine(dir, "title_version.png"), System.Drawing.Imaging.ImageFormat.Png);
+                }
+                sb.AppendLine("标题栏截图：title_version.png");
+            }
+            catch (Exception ex) { sb.AppendLine("标题栏截图失败：" + ex.Message); }
+
+            try
+            {
+                using (var dlg = new AboutForm())
+                {
+                    dlg.StartPosition = FormStartPosition.Manual;
+                    dlg.Location = new Point(80, 80);
+                    dlg.TopMost = true;
+                    dlg.Show();
+                    dlg.Activate();
+                    Application.DoEvents();
+                    System.Threading.Thread.Sleep(500);
+                    Application.DoEvents();
+                    var r2 = dlg.Bounds;
+                    using (var bmp = new Bitmap(r2.Width, r2.Height))
+                    {
+                        using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(r2.Left, r2.Top, 0, 0, r2.Size);
+                        bmp.Save(Path.Combine(dir, "about.png"), System.Drawing.Imaging.ImageFormat.Png);
+                    }
+                    sb.AppendLine("关于窗口截图：about.png");
+                    dlg.Close();
+                }
+            }
+            catch (Exception ex) { sb.AppendLine("关于窗口截图失败：" + ex.Message); }
+
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "uishot.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("[uishot] " + sb.ToString().Replace("\r\n", " "));
+        }
+
         // 导航栏“深度清理”：二次确认后以管理员权限重启自己 --deepclean，绕过 shell 直接删 $RECYCLE.BIN 内容
         void DeepCleanRecycleBin()
         {
@@ -4461,6 +4552,8 @@ namespace AfmEst
                 if (EmptyBinTest || EmptyReal || EmptyOpCount > 0) { RunEmptyBinTest(); return; }
                 if (DcTest) { RunDcTest(); return; }
                 if (UpdateTest) { RunUpdateTest(); return; }
+                if (UiShot) { RunUiShot(); return; }
+                if (UpdateApply) { RunUpdateApply(); return; }
                 if (!string.IsNullOrEmpty(AuditTestPath)) { RunAuditTest(AuditTestPath); return; }
                 if (!string.IsNullOrEmpty(DialogToShow))
                 {

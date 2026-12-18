@@ -83,6 +83,8 @@ namespace AfmEst
                 if (args.Any(a => string.Equals(a, "--emptyreal", StringComparison.OrdinalIgnoreCase))) form.EmptyReal = true;
                 if (args.Any(a => string.Equals(a, "--dctest", StringComparison.OrdinalIgnoreCase))) form.DcTest = true;
                 if (args.Any(a => string.Equals(a, "--updatetest", StringComparison.OrdinalIgnoreCase))) form.UpdateTest = true;
+                if (args.Any(a => string.Equals(a, "--uishot", StringComparison.OrdinalIgnoreCase))) form.UiShot = true;
+                if (args.Any(a => string.Equals(a, "--updateapply", StringComparison.OrdinalIgnoreCase))) form.UpdateApply = true;
                 for (int i = 0; i < args.Length - 1; i++)
                 {
                     if (string.Equals(args[i], "--emptyop", StringComparison.OrdinalIgnoreCase))

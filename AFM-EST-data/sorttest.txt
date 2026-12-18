@@ -1,0 +1,40 @@
+﻿AFM-EST 排序 / 列设置测试  2026-12-18 09:57:26
+------------------------------------------------------------
+AppConfig 路径: 左=D:\MyApp\AFM-EST文件管理器 右=C:\Users\Administrator\Desktop
+启动完成后：左=D:\MyApp\AFM-EST文件管理器  右=C:\Users\Administrator\Desktop
+Navigate 返回后立即读：左=D:\MyApp\AFM-EST文件管理器\AFM-EST-data\sorttest-left
+导航后：左=D:\MyApp\AFM-EST文件管理器\AFM-EST-data\sorttest-left  右=D:\MyApp\AFM-EST文件管理器\AFM-EST-data\sorttest-right
+样例目录：D:\MyApp\AFM-EST文件管理器\AFM-EST-data\sorttest-left / D:\MyApp\AFM-EST文件管理器\AFM-EST-data\sorttest-right  存在=True/True
+左窗格 大小 第 1 次点击 → 3,1（期望 3,1 正序）
+左窗格 大小 第 2 次点击 → 3,2（期望 3,2 倒序）
+左窗格 大小 第 3 次点击 → 3,0（期望 3,0 原序）
+右窗格 名称 第 1 次点击 → 0,1（期望 0,1 正序）
+  左窗格状态仍为 3,0（期望 3,0）
+列显隐：左=100  右=001（期望 100 / 001）
+列宽实测：左 日期=82 大小=0；右 日期=0 大小=42（隐藏的列宽应为 0）
+左窗格表头: 名称(518), 修改日期(82), 类型(0), 大小(0)   可见列: 名称 + 修改日期
+右窗格表头: 名称(633), 修改日期(0), 类型(0), 大小(42)   可见列: 名称 + 大小
+选中 sub 后“大小”列 = 4.39 KB（期望 4.39 KB）
+状态栏摘要: 已选 1 项  ·  4.39 KB
+  [失败] 状态栏没有合计大小
+选中 D 盘后“大小”列 = 167 GB（期望已用空间 167 GB）
+AI 入口：折叠成功=True 展开后=True 当前标签=ai
+导航树：网络=True 控制面板=True 回收站=True
+导航折叠：没找到节点 Tools (D:)
+  [失败] 再次点击已展开节点没有折叠
+回收站：路径=::recycle  条目=20000
+控制面板：路径=::controlpanel  条目=37
+网络：路径=::network  条目=0
+控制面板首项：BitLocker 驱动器加密  默认动词数=5
+右键菜单(磁盘)： 
+右键菜单(网络)： 在左窗格打开 / 在右窗格打开 / 在新窗口打开 / 复制路径 / 属性 / 刷新导航
+  [失败] 磁盘节点右键菜单缺少关键项
+右键菜单(回收站)： 在左窗格打开 / 在右窗格打开 / 在新窗口打开 / 复制路径 / 属性 / 清空回收站 / 深度清理（绕过系统，需管理员）… / 刷新导航
+打开所在位置(文件)：当前=D:\MyApp\AFM-EST文件管理器\AFM-EST-data\sorttest-left\sub 选中=s0.bin
+打开所在位置(文件夹)：当前=D:\MyApp\AFM-EST文件管理器\AFM-EST-data\sorttest-left 选中=sub
+拖放-预览：拖到「预览」→ 当前页=preview，面板展开=True
+拖放-对比：拖到「对比」→ 当前页=diff，面板展开=True
+拖放-AI ：拖到「AI 对话」→ 当前页=ai，面板展开=True，上下文 1 个文件
+拖放-工具：拖到「工具」→ 当前页=tools，面板展开=True
+------------------------------------------------------------
+失败 3 项

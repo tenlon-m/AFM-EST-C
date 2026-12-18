@@ -215,6 +215,8 @@ namespace AfmEst
                 sb.AppendLine("右键菜单(回收站)： " + menuRecycle);
                 if (menuRecycle.IndexOf("清空回收站", StringComparison.Ordinal) < 0)
                 { sb.AppendLine("  [失败] 回收站节点缺少“清空回收站”"); fail++; }
+                if (menuRecycle.IndexOf("深度清理", StringComparison.Ordinal) < 0)
+                { sb.AppendLine("  [失败] 回收站节点缺少“深度清理”"); fail++; }
 
                 // 窗格右键“打开所在的位置”：文件 → 所在目录并选中它；文件夹 → 父目录并选中它
                 left.Navigate(subDir);

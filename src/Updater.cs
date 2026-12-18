@@ -65,12 +65,19 @@ namespace AfmEst
             return "https://raw.githubusercontent.com/" + AppInfo.RepoOwner + "/" + AppInfo.RepoName + "/main/" + path;
         }
 
+        /// <summary>备用地址（raw 域名偶尔 502，改用 github.com 的 raw 跳转）。</summary>
+        static string MirrorUrl(string path)
+        {
+            return "https://github.com/" + AppInfo.RepoOwner + "/" + AppInfo.RepoName + "/raw/main/" + path;
+        }
+
         static string Get(string url, int timeoutMs)
         {
             var req = (HttpWebRequest)WebRequest.Create(url);
             req.UserAgent = "AFM-EST-Updater/" + AppInfo.Version;
             req.Timeout = timeoutMs;
             req.ReadWriteTimeout = timeoutMs;
+            req.AllowAutoRedirect = true;
             req.CachePolicy = new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
             using (var resp = (HttpWebResponse)req.GetResponse())
             using (var s = resp.GetResponseStream())
@@ -78,10 +85,30 @@ namespace AfmEst
                 return r.ReadToEnd();
         }
 
+        /// <summary>主地址 + 备用地址，各试 2 次（raw 域名偶发 502）。</summary>
+        static string GetWithRetry(string path, int timeoutMs)
+        {
+            var urls = new string[] { RawUrl(path), MirrorUrl(path) };
+            string last = "未知错误";
+            foreach (var u in urls)
+            {
+                for (int attempt = 0; attempt < 2; attempt++)
+                {
+                    try { return Get(u, timeoutMs); }
+                    catch (Exception ex)
+                    {
+                        last = u + "：" + ex.Message;
+                        if (attempt == 0) System.Threading.Thread.Sleep(1200);
+                    }
+                }
+            }
+            throw new Exception(last);
+        }
+
         /// <summary>读远端 version.txt，返回远端版本号；失败抛异常。</summary>
         public static string RemoteVersion(int timeoutMs)
         {
-            string txt = Get(RawUrl("version.txt"), timeoutMs);
+            string txt = GetWithRetry("version.txt", timeoutMs);
             if (string.IsNullOrEmpty(txt)) throw new Exception("version.txt 为空");
             string line = txt.Replace("\r", "").Split('\n')[0].Trim();
             if (line.Length == 0) throw new Exception("version.txt 第一行为空");
@@ -91,10 +118,33 @@ namespace AfmEst
         /// <summary>下载远端 exe 到本地临时文件，progress 回调 (已下载字节, 总字节)。</summary>
         public static void DownloadExe(string dest, int timeoutMs, Action<long, long> progress)
         {
-            var req = (HttpWebRequest)WebRequest.Create(RawUrl("AFM-EST.exe"));
+            var urls = new string[] { RawUrl("AFM-EST.exe"), MirrorUrl("AFM-EST.exe") };
+            string last = "未知错误";
+            foreach (var u in urls)
+            {
+                try
+                {
+                    DownloadOne(u, dest, timeoutMs, progress);
+                    var fi = new FileInfo(dest);
+                    if (fi.Length < 100 * 1024) throw new Exception("下载到的文件太小（" + fi.Length + " 字节），可能不是有效程序");
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    last = u + "：" + ex.Message;
+                    try { if (File.Exists(dest)) File.Delete(dest); } catch { }
+                }
+            }
+            throw new Exception(last);
+        }
+
+        static void DownloadOne(string url, string dest, int timeoutMs, Action<long, long> progress)
+        {
+            var req = (HttpWebRequest)WebRequest.Create(url);
             req.UserAgent = "AFM-EST-Updater/" + AppInfo.Version;
             req.Timeout = timeoutMs;
             req.ReadWriteTimeout = timeoutMs;
+            req.AllowAutoRedirect = true;
             using (var resp = (HttpWebResponse)req.GetResponse())
             using (var s = resp.GetResponseStream())
             using (var fs = new FileStream(dest, FileMode.Create, FileAccess.Write, FileShare.None))
@@ -111,8 +161,6 @@ namespace AfmEst
                     if (progress != null && (tick++ % 4 == 0 || got == total)) progress(got, total);
                 }
             }
-            var fi = new FileInfo(dest);
-            if (fi.Length < 100 * 1024) throw new Exception("下载到的文件太小（" + fi.Length + " 字节），可能不是有效程序");
         }
 
         /// <summary>写一个等待本进程退出、替换并重启的批处理，然后调用方应立刻退出程序。</summary>
@@ -122,27 +170,43 @@ namespace AfmEst
             int pid = Process.GetCurrentProcess().Id;
             string dir = Path.GetDirectoryName(exe);
             string bak = Path.Combine(dir, "AFM-EST.old.exe");
+            string log = Path.Combine(Path.GetTempPath(), "afm_est_update.log");
             batPath = Path.Combine(Path.GetTempPath(), "afm_est_update_" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".bat");
 
+            // 说明：不用 timeout（无控制台时会直接报错），改用 ping 做延时；替换失败重试 12 次
             var sb = new StringBuilder();
             sb.AppendLine("@echo off");
-            sb.AppendLine("chcp 65001 >nul");
+            sb.AppendLine("setlocal enabledelayedexpansion");
+            sb.AppendLine("set LOG=" + log);
+            sb.AppendLine("echo [start %date% %time%] > \"%LOG%\"");
             sb.AppendLine(":wait");
             sb.AppendLine("tasklist /FI \"PID eq " + pid + "\" 2>nul | find \"" + pid + "\" >nul");
             sb.AppendLine("if not errorlevel 1 (");
-            sb.AppendLine("  timeout /t 1 /nobreak >nul");
+            sb.AppendLine("  ping -n 2 127.0.0.1 >nul");
             sb.AppendLine("  goto wait");
             sb.AppendLine(")");
-            sb.AppendLine("timeout /t 1 /nobreak >nul");
-            sb.AppendLine("if exist \"" + bak + "\" del /f /q \"" + bak + "\" >nul 2>nul");
-            sb.AppendLine("move /y \"" + exe + "\" \"" + bak + "\" >nul 2>nul");
-            sb.AppendLine("move /y \"" + newExe + "\" \"" + exe + "\" >nul 2>nul");
-            sb.AppendLine("if errorlevel 1 (");
-            sb.AppendLine("  if exist \"" + bak + "\" move /y \"" + bak + "\" \"" + exe + "\" >nul 2>nul");
-            sb.AppendLine("  start \"\" \"" + exe + "\"");
-            sb.AppendLine("  exit /b 1");
+            sb.AppendLine("echo [exited] >> \"%LOG%\"");
+            sb.AppendLine("ping -n 4 127.0.0.1 >nul");
+            sb.AppendLine("if exist \"" + bak + "\" del /f /q \"" + bak + "\" >> \"%LOG%\" 2>&1");
+            sb.AppendLine("set N=0");
+            sb.AppendLine(":retry");
+            sb.AppendLine("set /a N+=1");
+            sb.AppendLine("echo [try !N!] >> \"%LOG%\"");
+            sb.AppendLine("move /y \"" + exe + "\" \"" + bak + "\" >> \"%LOG%\" 2>&1");
+            sb.AppendLine("move /y \"" + newExe + "\" \"" + exe + "\" >> \"%LOG%\" 2>&1");
+            sb.AppendLine("if exist \"" + newExe + "\" (");
+            sb.AppendLine("  if !N! lss 12 (");
+            sb.AppendLine("    ping -n 3 127.0.0.1 >nul");
+            sb.AppendLine("    goto retry");
+            sb.AppendLine("  )");
             sb.AppendLine(")");
-            sb.AppendLine("del /f /q \"" + bak + "\" >nul 2>nul");
+            sb.AppendLine("if exist \"" + newExe + "\" (");
+            sb.AppendLine("  echo [failed restore] >> \"%LOG%\"");
+            sb.AppendLine("  if not exist \"" + exe + "\" if exist \"" + bak + "\" move /y \"" + bak + "\" \"" + exe + "\" >> \"%LOG%\" 2>&1");
+            sb.AppendLine(") else (");
+            sb.AppendLine("  echo [replaced ok] >> \"%LOG%\"");
+            sb.AppendLine("  if exist \"" + bak + "\" del /f /q \"" + bak + "\" >> \"%LOG%\" 2>&1");
+            sb.AppendLine(")");
             sb.AppendLine("start \"\" \"" + exe + "\"");
             sb.AppendLine("(goto) 2>nul & del \"%~f0\"");
 
@@ -358,3 +422,5 @@ namespace AfmEst
         }
     }
 }
+
+
