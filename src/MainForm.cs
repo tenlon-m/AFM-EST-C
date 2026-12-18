@@ -112,7 +112,7 @@ namespace AfmEst
 
         public MainForm()
         {
-            Text = "AFM-EST 文件管理器";
+            Text = AppInfo.Title;
             StartPosition = FormStartPosition.CenterScreen;
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
@@ -595,6 +595,7 @@ namespace AfmEst
             help.DropDownItems.Add(MenuItem("快捷键一览", "", delegate { using (var dlg = new HelpForm("快捷键")) dlg.ShowDialog(this); }));
             help.DropDownItems.Add(MenuItem("常见问题", "", delegate { using (var dlg = new HelpForm("常见问题")) dlg.ShowDialog(this); }));
             help.DropDownItems.Add(new ToolStripSeparator());
+            help.DropDownItems.Add(MenuItem("检查更新…", "", delegate { using (var dlg = new UpdateForm(true)) dlg.ShowDialog(this); }));
             help.DropDownItems.Add(MenuItem("打开数据目录", "", delegate { Shell.Open(AppPaths.DataDir); }));
             help.DropDownItems.Add(MenuItem("关于", "", delegate { using (var dlg = new AboutForm()) dlg.ShowDialog(this); }));
 
@@ -1342,6 +1343,7 @@ namespace AfmEst
             {
                 menu.Items.Add(new ToolStripSeparator());
                 menu.Items.Add(MenuItem("清空回收站", "", delegate { EmptyRecycleBinFromNav(); }));
+                menu.Items.Add(MenuItem("深度清理（绕过系统，需管理员）…", "", delegate { DeepCleanRecycleBin(); }));
             }
             if (isNormal && !inFavorites)
             {
@@ -2467,7 +2469,198 @@ namespace AfmEst
             try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "navcheck.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
         }
 
-        // 导航栏“清空回收站”：先按盘统计数量与体积给确认框，再逐盘清空并显示进度
+        // --dctest：深度清理逻辑自检（在临时目录模拟回收站结构，不碰真实回收站）
+        public bool DcTest;
+        // --updatetest：检查在线更新链路（只读 version.txt，不下载不替换）+ 核对版本号显示
+        public bool UpdateTest;
+
+        void RunDcTest()
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("深度清理自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("当前进程是管理员：" + DeepClean.IsAdmin());
+            string sid;
+            var dirs = DeepClean.BinDirs(out sid);
+            sb.AppendLine("SID：" + sid);
+            foreach (var d in dirs) sb.AppendLine("  真实回收站目录：" + d + "  条目 " + DeepClean.CountEntries(d).ToString("N0"));
+            if (dirs.Count == 0) sb.AppendLine("  （当前用户没有可见的 $RECYCLE.BIN 子目录）");
+
+            string root = @"D:\_dc_test";
+            try
+            {
+                if (Directory.Exists(root)) Directory.Delete(root, true);
+                string fake = Path.Combine(root, "$RECYCLE.BIN", sid);
+                Directory.CreateDirectory(fake);
+                for (int i = 0; i < 50; i++) File.WriteAllText(Path.Combine(fake, "$R" + i + ".txt"), new string('x', 100));
+                for (int i = 0; i < 50; i++) File.WriteAllText(Path.Combine(fake, "$I" + i + ".txt"), "rec");
+                string sub = Path.Combine(fake, "$Rsub_folder");
+                Directory.CreateDirectory(sub);
+                File.WriteAllText(Path.Combine(sub, "a.bin"), "abcdefghij");
+                sb.AppendLine();
+                sb.AppendLine("模拟目录：" + fake);
+                sb.AppendLine("  CountEntries（跳过 $I）= " + DeepClean.CountEntries(fake) + "（预期 51：50 个 $R + 1 个文件夹）");
+                var log = new System.Text.StringBuilder();
+                List<string> fails;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                long[] r = DeepClean.PurgeDirectory(fake, null, out fails, log);
+                sw.Stop();
+                sb.AppendLine("  PurgeDirectory：成功 " + r[0] + " / 失败 " + r[1] + " / 释放 " + r[2] + " 字节，用时 " + sw.ElapsedMilliseconds + " ms");
+                sb.AppendLine("  预期：成功 101（50 个 $R + 50 个 $I + 1 个文件夹）");
+                sb.AppendLine("  目录剩余条目：" + Directory.GetFileSystemEntries(fake).Length + "（预期 0）");
+                sb.AppendLine("  失败明细：" + (fails.Count == 0 ? "无" : string.Join(" | ", fails.ToArray())));
+                sb.AppendLine("  结论：" + (r[0] == 101 && r[2] >= 5000 && fails.Count == 0 ? "通过" : "需要检查"));
+                try { Directory.Delete(root, true); } catch { }
+                sb.AppendLine("  测试目录已清理：" + !Directory.Exists(root));
+            }
+            catch (Exception ex) { sb.AppendLine("模拟测试失败：" + ex.Message); }
+
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "dctest.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("[dctest] " + sb.ToString().Replace("\r\n", " "));
+        }
+
+        void RunUpdateTest()
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("在线更新自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("当前版本：" + AppInfo.Version + "   构建日期：" + AppInfo.BuildDate);
+            sb.AppendLine("窗口标题：" + Text);
+            sb.AppendLine("标题含版本号：" + Text.Contains("v" + AppInfo.Version));
+            try
+            {
+                using (var dlg = new AboutForm())
+                {
+                    var texts = new List<string>();
+                    CollectTexts(dlg, texts);
+                    string all = string.Join(" | ", texts.ToArray());
+                    sb.AppendLine("关于窗口含版本号：" + all.Contains("v" + AppInfo.Version));
+                    sb.AppendLine("关于窗口含仓库地址：" + all.Contains(AppInfo.RepoUrl));
+                }
+            }
+            catch (Exception ex) { sb.AppendLine("关于窗口检查失败：" + ex.Message); }
+
+            sb.AppendLine();
+            sb.AppendLine("版本比较自检：");
+            sb.AppendLine("  1.1.0 vs 1.1.0 = " + AppInfo.CompareVersion("1.1.0", "1.1.0") + "（预期 0）");
+            sb.AppendLine("  1.2.0 vs 1.1.0 = " + AppInfo.CompareVersion("1.2.0", "1.1.0") + "（预期 1）");
+            sb.AppendLine("  1.0.9 vs 1.1.0 = " + AppInfo.CompareVersion("1.0.9", "1.1.0") + "（预期 -1）");
+
+            sb.AppendLine();
+            sb.AppendLine("远端检查：" + Updater.RawUrl("version.txt"));
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                string remote = Updater.RemoteVersion(15000);
+                sw.Stop();
+                sb.AppendLine("  远端版本：" + remote + "（" + sw.ElapsedMilliseconds + " ms）");
+                int cmp = AppInfo.CompareVersion(remote, AppInfo.Version);
+                sb.AppendLine("  比较结果：" + cmp + (cmp > 0 ? " → 有新版本" : cmp == 0 ? " → 已是最新" : " → 本地比远端新"));
+                sb.AppendLine("  下载地址：" + Updater.RawUrl("AFM-EST.exe"));
+                sb.AppendLine("  结论：链路可用");
+            }
+            catch (Exception ex)
+            {
+                sw.Stop();
+                sb.AppendLine("  查询失败（" + sw.ElapsedMilliseconds + " ms）：" + ex.Message);
+                sb.AppendLine("  说明：远端 version.txt 需要已推送到 main 分支；网络需能访问 raw.githubusercontent.com。");
+            }
+
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "updatetest.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("[updatetest] " + sb.ToString().Replace("\r\n", " "));
+        }
+
+        static void CollectTexts(Control c, List<string> outList)
+        {
+            if (!string.IsNullOrEmpty(c.Text)) outList.Add(c.Text);
+            foreach (Control ch in c.Controls) CollectTexts(ch, outList);
+        }
+
+        // 导航栏“深度清理”：二次确认后以管理员权限重启自己 --deepclean，绕过 shell 直接删 $RECYCLE.BIN 内容
+        void DeepCleanRecycleBin()
+        {
+            string sid;
+            var dirs = DeepClean.BinDirs(out sid);
+            if (dirs.Count == 0) { Msg.Info("没有找到属于当前用户的回收站目录（$RECYCLE.BIN）。"); return; }
+
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("深度清理会绕过回收站的系统接口，直接删除磁盘上 $RECYCLE.BIN 里的内容。");
+            sb.AppendLine();
+            int totalEntries = 0;
+            foreach (var d in dirs)
+            {
+                int n = DeepClean.CountEntries(d);
+                totalEntries += n;
+                sb.AppendLine("  " + d + "（" + n.ToString("N0") + " 项）");
+            }
+            sb.AppendLine();
+            var probe = RecycleBinTool.Snapshot();
+            long items = 0, bytes = 0;
+            foreach (var p in probe) { items += p.Items; bytes += p.Bytes; }
+            sb.AppendLine("系统报告回收站：" + items.ToString("N0") + " 项 · " + Fmt.Size(bytes));
+            sb.AppendLine();
+            sb.AppendLine("为什么需要它：系统清空接口在项数很多或存在损坏项时会极慢、甚至删不动；");
+            sb.AppendLine("这条路先接管目录权限再逐个删，能真正删掉并显示每一项进度。");
+            sb.AppendLine();
+            sb.AppendLine("代价：下一步会弹 UAC 请求管理员权限；删除不可撤销；");
+            sb.AppendLine("清理期间请不要关闭管理员窗口，完成时会自己弹出结果。");
+            sb.AppendLine();
+            sb.Append("确定要深度清理吗？");
+
+            var r = MessageBox.Show(this, sb.ToString(), "深度清理回收站（不可撤销）",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+            if (r != DialogResult.Yes) return;
+
+            try
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo(Application.ExecutablePath, "--deepclean")
+                {
+                    UseShellExecute = true,
+                    Verb = "runas",
+                    WorkingDirectory = AppPaths.ExeDir
+                };
+                var p = System.Diagnostics.Process.Start(psi);
+                if (p == null) { Msg.Warn("没能启动管理员进程。"); return; }
+                ShowStatusTip("深度清理已在管理员窗口中进行，完成后会自动刷新…", 15);
+                int pid = p.Id;
+                new System.Threading.Thread(delegate ()
+                {
+                    try { p.WaitForExit(); } catch { }
+                    try
+                    {
+                        BeginInvoke(new Action(delegate
+                        {
+                            foreach (var pane in new[] { LeftPane, RightPane })
+                                if (string.Equals(pane.CurrentPath, ShellNamespace.Recycle, StringComparison.OrdinalIgnoreCase)) pane.Refresh2();
+                            try { BuildNavTree(); SyncNavSelection(); } catch { }
+                            UpdateStatus();
+                            string tip = LastDeepCleanLine();
+                            ShowStatusTip(tip, 15);
+                        }));
+                    }
+                    catch { }
+                }) { IsBackground = true }.Start();
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                Msg.Info("已取消（没有取得管理员权限），回收站未做任何改动。");
+            }
+            catch (Exception ex)
+            {
+                Msg.Warn("启动深度清理失败：" + ex.Message);
+            }
+        }
+
+        static string LastDeepCleanLine()
+        {
+            try
+            {
+                if (!File.Exists(DeepClean.ReportPath)) return "深度清理已结束。";
+                var lines = File.ReadAllLines(DeepClean.ReportPath);
+                for (int i = lines.Length - 1; i >= 0; i--)
+                    if (lines[i].StartsWith("总计：")) return lines[i];
+                return "深度清理已结束。";
+            }
+            catch { return "深度清理已结束。"; }
+        }
         void EmptyRecycleBinFromNav()
         {
             var drives = RecycleBinTool.Snapshot();
@@ -4266,6 +4459,8 @@ namespace AfmEst
                 if (!string.IsNullOrEmpty(AiUiQuestion)) { RunAiUiTest(AiUiQuestion); return; }
                 if (!string.IsNullOrEmpty(PasteTestPath)) { RunPasteTest(PasteTestPath); return; }
                 if (EmptyBinTest || EmptyReal || EmptyOpCount > 0) { RunEmptyBinTest(); return; }
+                if (DcTest) { RunDcTest(); return; }
+                if (UpdateTest) { RunUpdateTest(); return; }
                 if (!string.IsNullOrEmpty(AuditTestPath)) { RunAuditTest(AuditTestPath); return; }
                 if (!string.IsNullOrEmpty(DialogToShow))
                 {

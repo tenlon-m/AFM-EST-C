@@ -1028,6 +1028,7 @@ namespace AfmEst
 · --undotest 撤销自检：真做重命名/新建/复制/移动/删除，再逐个 Ctrl+Z 核对是否复原
 · --bigdir ""大目录"" 量第一批可见耗时与全部画完耗时  ·  --pintest ""路径"" 真建一次开始菜单快捷方式并清理
 · --emptytest 回收站：只读统计项数/体积 + 进度窗截图（不删）  ·  --emptyreal 真清一次并每 5 秒采样进度
+· --dctest 深度清理逻辑自检（临时目录模拟回收站，不碰真实数据）  ·  --updatetest 只读远端版本号并核对标题/关于里的版本
 · 启动耗时看日志里的 [启动] 界面就绪 总计 N ms（本机约 0.5 秒），超过 1.5 秒会另记一条警告
 · --mediaerr ""文件"" 分析某个音视频为何转换失败  ·  --convbad ""文件"" 在转换面板里跑一遍并把失败提示留在屏幕上
 · --preview ""文件"" 直接预览某文件  ·  --diff、--ai-test、--ask、--sysinfo 等其余开关见 README
@@ -1062,17 +1063,19 @@ namespace AfmEst
             MinimizeBox = false;
             Font = new Font("Microsoft YaHei UI", 9f);
 
-            var title = new Label { Text = "AFM-EST 文件管理器", Left = 24, Top = 22, Width = 460, Height = 30, Font = new Font("Microsoft YaHei UI", 16f, FontStyle.Bold) };
+            var title = new Label { Text = AppInfo.Title, Left = 24, Top = 22, Width = 460, Height = 30, Font = new Font("Microsoft YaHei UI", 16f, FontStyle.Bold) };
             var sub = new Label { Text = "C# 双窗格文件管理器 · 本地 AI 增强版", Left = 26, Top = 58, Width = 460, Height = 22, ForeColor = Theme.P.SubtleText };
             var info = new Label
             {
-                Left = 26, Top = 96, Width = 470, Height = 170,
-                Text = "版本：1.0.0\n运行时：.NET Framework 4.8（Windows 自带，无需安装）\n界面：WinForms 原生控件，单文件绿色运行\n\n" +
+                Left = 26, Top = 96, Width = 470, Height = 190,
+                Text = "版本：v" + AppInfo.Version + "（构建 " + AppInfo.BuildDate + "）\n运行时：.NET Framework 4.8（Windows 自带，无需安装）\n界面：WinForms 原生控件，单文件绿色运行\n仓库：" + AppInfo.RepoUrl + "\n\n" +
                        "功能：双窗格浏览、预览、搜索、文本/文件夹对比、压缩解压、\n哈希校验、批量重命名、编码与图片转换、文件合并、\n本地 AI 对话（Ollama / llama.cpp / OpenAI 兼容）、模型管理、系统信息。\n\n" +
                        "数据目录：" + AppPaths.DataDir
             };
-            var close = new Button { Text = "关闭", Left = 400, Top = 288, Width = 90, Height = 30, DialogResult = DialogResult.OK };
-            Controls.AddRange(new Control[] { title, sub, info, close });
+            var btnUpdate = new Button { Text = "检查更新…", Left = 296, Top = 292, Width = 96, Height = 30 };
+            btnUpdate.Click += delegate { using (var f = new UpdateForm(true)) f.ShowDialog(this); };
+            var close = new Button { Text = "关闭", Left = 400, Top = 292, Width = 90, Height = 30, DialogResult = DialogResult.OK };
+            Controls.AddRange(new Control[] { title, sub, info, btnUpdate, close });
             AcceptButton = close;
             Theme.Apply(this);
         }

@@ -40,6 +40,8 @@ namespace AfmEst
                 return EncSelfTest.Run(args);
             if (args.Any(a => string.Equals(a, "--crtest", StringComparison.OrdinalIgnoreCase)))
                 return CrumbSelfTest.Run(args);
+            if (args.Any(a => string.Equals(a, "--deepclean", StringComparison.OrdinalIgnoreCase)))
+                return DeepClean.RunElevated(args);
 
             try
             {
@@ -79,6 +81,8 @@ namespace AfmEst
                 if (args.Any(a => string.Equals(a, "--undotest", StringComparison.OrdinalIgnoreCase))) form.UndoTest = true;
                 if (args.Any(a => string.Equals(a, "--emptytest", StringComparison.OrdinalIgnoreCase))) form.EmptyBinTest = true;
                 if (args.Any(a => string.Equals(a, "--emptyreal", StringComparison.OrdinalIgnoreCase))) form.EmptyReal = true;
+                if (args.Any(a => string.Equals(a, "--dctest", StringComparison.OrdinalIgnoreCase))) form.DcTest = true;
+                if (args.Any(a => string.Equals(a, "--updatetest", StringComparison.OrdinalIgnoreCase))) form.UpdateTest = true;
                 for (int i = 0; i < args.Length - 1; i++)
                 {
                     if (string.Equals(args[i], "--emptyop", StringComparison.OrdinalIgnoreCase))
