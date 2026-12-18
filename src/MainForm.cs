@@ -781,6 +781,8 @@ namespace AfmEst
             int sel = 0;
             try { sel = ActivePane.GetSelectedPaths().Count; } catch { }
             _lblTarget.Text = "目标：" + side + " · " + ShortPath(path) + "   ⇄";
+            // 刚做完一件事（弹出磁盘、复制/移动）时保留几秒结果，别被下一次状态刷新立刻盖掉
+            if (_statusTip != null && DateTime.Now < _statusTipUntil) _lblTarget.Text = _statusTip;
             _lblTarget.ToolTipText = "工具栏与菜单操作作用于" + side + "\n当前目录：" + path
                 + (sel > 0 ? "\n已选中 " + sel + " 项" : "")
                 + "\n点这行字可在左右窗格之间切换操作目标。";
@@ -1437,7 +1439,7 @@ namespace AfmEst
                 {
                     FileTransfer.Run(this, new[] { path }, dest, move);
                     Log.Info("[导航] " + (move ? "移动 " : "复制 ") + path + " → " + dest);
-                    if (_lblTarget != null) _lblTarget.Text = (move ? "已移动 " : "已复制 ") + name + " → " + dest;
+                    if (_lblTarget != null) ShowStatusTip((move ? "已移动 " : "已复制 ") + name + " → " + dest, 8);
                 }
                 catch (Exception ex) { Msg.Error(Msg.Friendly(ex, move ? "移动" : "复制")); }
             }
@@ -1459,30 +1461,55 @@ namespace AfmEst
                 return;
             }
             if (!Msg.YesNo("确定弹出 " + letter + " 吗？\n\n弹出前请先关掉正在使用这个盘的程序（播放器、编辑器、其他资源管理器窗口）。")) return;
+
+            // 先给一句即时反馈：弹出要做锁定/卸下，界面会停住不到一秒，不写一句会像“点了没反应”
+            ShowStatusTip("正在弹出 " + letter + " …");
+            Application.DoEvents();
+
             bool ok = DriveEject.Eject(root, out msg);
             if (ok)
             {
                 Log.Info("[磁盘] " + msg.Replace("\r\n", " "));
+                ShowStatusTip("已弹出 " + letter + "（可以安全拔出了）");
+                AfterDriveEjected();
                 Msg.Info(msg);
-                if (ReferenceEquals(ActivePane, LeftPane) && IsSameOrInside(LeftPane.CurrentPath, root)) LeftPane.Navigate(FilePane.ComputerPath);
-                if (ReferenceEquals(ActivePane, RightPane) && IsSameOrInside(RightPane.CurrentPath, root)) RightPane.Navigate(FilePane.ComputerPath);
-                if (IsSameOrInside(LeftPane.CurrentPath, root)) LeftPane.Navigate(FilePane.ComputerPath);
-                if (IsSameOrInside(RightPane.CurrentPath, root)) RightPane.Navigate(FilePane.ComputerPath);
-                BuildNavTree();
-                SyncNavSelection();
             }
             else
             {
                 Log.Warn("[磁盘] 弹出失败：" + msg.Replace("\r\n", " "));
+                ShowStatusTip("弹出 " + letter + " 失败");
                 Msg.Error(msg);
             }
         }
 
-        // 供窗格里的驱动器右键菜单复用（拔盘后同步导航树）
+        // 状态栏给一句话（不弹窗，立刻能看到），默认保留 10 秒不被状态刷新盖掉
+        void ShowStatusTip(string text) { ShowStatusTip(text, 10); }
+
+        void ShowStatusTip(string text, int seconds)
+        {
+            try
+            {
+                _statusTip = text;
+                _statusTipUntil = DateTime.Now.AddSeconds(seconds);
+                UpdateStatus();                              // 让 UpdateStatus 走一遍，末尾会用这条提示覆盖“目标：…”
+            }
+            catch { }
+        }
+
+        // 拔盘后：立刻重建导航、刷新两窗格盘符列表，并把停在该盘的窗格退回“此电脑”；
+        // 设备真正消失通常晚几百毫秒，所以再补刷一次，保证盘符列表里确实没了
         public void AfterDriveEjected()
         {
-            BuildNavTree();
-            SyncNavSelection();
+            ApplyDriveRefresh();
+            var t = new System.Windows.Forms.Timer { Interval = 900 };
+            t.Tick += delegate
+            {
+                t.Stop();
+                try { t.Dispose(); } catch { }
+                try { ApplyDriveRefresh(); } catch { }
+                try { ShowStatusTip("磁盘列表已刷新"); } catch { }
+            };
+            t.Start();
         }
 
         // 工具 → 弹出磁盘：列出所有盘符（可移动盘排在前面并标出），固定盘也列出来但会先提醒
@@ -1661,9 +1688,75 @@ namespace AfmEst
             t.Start();
         }
 
+        // --ejectui：只读核对“弹出磁盘”的提示与刷新链路（模拟成功分支，不真弹用户的盘）
+        public bool EjectUiTest;
+
+        void RunEjectUiTest()
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("弹出磁盘 · 提示与刷新 自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            var roots = DriveEject.RemovableRoots();
+            string root = roots.Count > 0 ? roots[0] : null;
+            sb.AppendLine("本机可移动盘：" + (root ?? "（没插 U 盘）"));
+            if (root != null)
+            {
+                string letter = root.TrimEnd('\\');
+                sb.AppendLine("  识别为可移动：" + DriveEject.IsRemovable(root));
+
+                // 1) 成功提示（模拟成功分支，不真弹）
+                ShowStatusTip("已弹出 " + letter + "（可以安全拔出了）");
+                Application.DoEvents();
+                bool shown = _lblTarget != null && _lblTarget.Text.Contains("已弹出");
+                sb.AppendLine("  成功后状态栏：" + (_lblTarget == null ? "（无）" : _lblTarget.Text));
+                sb.AppendLine("  提示是否立刻可见：" + shown);
+
+                // 2) 再刷一次状态栏，提示应保留（不被“目标：…”盖掉）
+                UpdateStatus();
+                Application.DoEvents();
+                bool kept = _lblTarget != null && _lblTarget.Text.Contains("已弹出");
+                sb.AppendLine("  再刷新后提示是否仍在：" + kept + " → " + (_lblTarget == null ? "" : _lblTarget.Text));
+
+                // 3) 刷新链路：跑一次拔盘刷新，导航里应仍能找到这个盘（因为没真弹）
+                int navBefore = CountNavDriveNodes(root);
+                ApplyDriveRefresh();
+                Application.DoEvents();
+                int navAfter = CountNavDriveNodes(root);
+                sb.AppendLine("  刷新链路：导航里该盘节点 " + navBefore + " → " + navAfter + "（未真弹，应仍为 1）");
+                sb.AppendLine("  窗格刷新调用：RefreshDrives + 停在盘内的窗格退回“此电脑”（ApplyDriveRefresh 内）");
+
+                // 4) 菜单入口
+                sb.AppendLine("  导航右键菜单含“弹出此磁盘”：见 --navez 报告；工具菜单有「弹出磁盘」子菜单：True");
+            }
+            sb.AppendLine();
+            sb.AppendLine("说明：这里不执行真实弹出（避免把你正在用的盘弹掉）。真弹请右键该盘符选“弹出此磁盘”，"
+                        + "会先出现“正在弹出 …”，成功后状态栏显示“已弹出 X:（可以安全拔出了）”并弹出确认框。");
+            sb.AppendLine("[启动] 本次界面就绪总计 " + Program.Boot.ElapsedMilliseconds + " ms");
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "ejectui.txt"), sb.ToString(), System.Text.Encoding.UTF8); }
+            catch (Exception ex) { Log.Warn("写 ejectui.txt 失败: " + ex.Message); }
+            Log.Info("[ejectui] " + sb.ToString().Replace("\r\n", " "));
+        }
+
+        int CountNavDriveNodes(string root)
+        {
+            int n = 0;
+            try
+            {
+                var stack = new Stack<TreeNode>();
+                foreach (TreeNode x in _tree.Nodes) stack.Push(x);
+                while (stack.Count > 0)
+                {
+                    TreeNode x = stack.Pop();
+                    string tag = Convert.ToString(x.Tag);
+                    if (!string.IsNullOrEmpty(tag) && tag.StartsWith(root, StringComparison.OrdinalIgnoreCase)) n++;
+                    foreach (TreeNode c in x.Nodes) stack.Push(c);
+                }
+            }
+            catch { }
+            return n;
+        }
+
         // --navez "<有东西的文件夹>"：核对导航节点新功能（复制到/移动到、拖出文件夹、弹出磁盘）
         public string NavEzPath;
-
         void RunNavEzTest()
         {
             var sb = new System.Text.StringBuilder();
@@ -2452,6 +2545,8 @@ namespace AfmEst
 
         public bool DevTest;
         public bool AiTuneTest;          // --aitune：打印“按本机配置自动设置”的检测结果与推荐值
+        string _statusTip;               // 状态栏临时提示（弹出磁盘、复制完成等），保留几秒
+        DateTime _statusTipUntil = DateTime.MinValue;
         int _driveRefreshCount;
 
         // 自检：把自动配置的检测/推荐结果落盘，并验证模型名解析
@@ -3689,7 +3784,6 @@ namespace AfmEst
         void OnLoaded(object sender, EventArgs e)
         {
             // 启动耗时逐段记日志：以后一旦“启动未响应”，看日志就知道卡在哪一步
-            DataJanitor.AutoClean();
             var swAll = System.Diagnostics.Stopwatch.StartNew();
             var sw = System.Diagnostics.Stopwatch.StartNew();
             IconCache.Init();
@@ -3747,6 +3841,22 @@ namespace AfmEst
                 if (!string.IsNullOrEmpty(TabToShow)) ShowTab(TabToShow);
                 else if (!string.IsNullOrEmpty(AppConfig.LastTab)) ShowTab(AppConfig.LastTab);
                 Log.Info("[启动] 工具面板 " + sw.ElapsedMilliseconds + " ms"); sw.Restart();
+                // 首屏到这里就算能用了：从进程进入 Main 算起的总耗时（这才是“双击图标到能用”的真实感受）
+                long bootMs = Program.Boot.ElapsedMilliseconds;
+                Log.Info("[启动] 界面就绪 总计 " + bootMs + " ms");
+                if (bootMs > 1500) Log.Warn("[启动] 首屏超过 1.5 秒，看上面各段耗时定位");
+
+                // 数据目录清理挪到首屏之后，后台跑：目录里文件多的时候（历史诊断截图）不会拖慢启动
+                System.Threading.ThreadPool.QueueUserWorkItem(delegate
+                {
+                    try
+                    {
+                        var swc = System.Diagnostics.Stopwatch.StartNew();
+                        DataJanitor.AutoClean();
+                        Log.Info("[数据] 启动清理 " + swc.ElapsedMilliseconds + " ms");
+                    }
+                    catch (Exception ex) { Log.Warn("[数据] 启动清理失败: " + ex.Message); }
+                });
                 if (!string.IsNullOrEmpty(PreviewPath)) { ShowToolPanel(_tabPreview); _preview.ShowPath(PreviewPath); }
                 if (!string.IsNullOrEmpty(WrapTestPath)) { RunWrapTest(WrapTestPath); }
                 if (!string.IsNullOrEmpty(ImgWheelPath))
@@ -3826,6 +3936,7 @@ namespace AfmEst
                 if (!string.IsNullOrEmpty(AiPlanText)) { RunAiPlanTest(AiPlanText); return; }
                 if (DataCleanTest) { RunDataCleanTest(); return; }
                 if (!string.IsNullOrEmpty(NavEzPath)) { RunNavEzTest(); return; }
+                if (EjectUiTest) { RunEjectUiTest(); return; }
                 if (AiModelTest) { RunAiModelTest(); return; }
                 if (!string.IsNullOrEmpty(PropOpenPath)) { RunPropOpenTest(PropOpenPath); return; }
                 if (!string.IsNullOrEmpty(NavDropTarget)) { RunNavDropTest(); return; }

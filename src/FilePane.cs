@@ -2286,11 +2286,14 @@ namespace AfmEst
                 return;
             }
             if (!Msg.YesNo("确定弹出 " + letter + " 吗？\n\n弹出前请先关掉正在使用这个盘的程序（播放器、编辑器、其他资源管理器窗口）。")) return;
+            // 即时反馈：弹出期间界面会停不到一秒，写一句免得像“没反应”
+            if (StatusMessage != null) StatusMessage("正在弹出 " + letter + " …");
+            Application.DoEvents();
             bool ok = DriveEject.Eject(root, out msg);
             if (ok)
             {
                 Log.Info("[磁盘] " + msg.Replace("\r\n", " "));
-                if (StatusMessage != null) StatusMessage("已弹出 " + letter);
+                if (StatusMessage != null) StatusMessage("已弹出 " + letter + "（可以安全拔出了）");
                 // 还停在这个盘里就退到“此电脑”，否则一刷新就是一片空白
                 try
                 {
@@ -2307,6 +2310,7 @@ namespace AfmEst
             else
             {
                 Log.Warn("[磁盘] 弹出失败：" + msg.Replace("\r\n", " "));
+                if (StatusMessage != null) StatusMessage("弹出 " + letter + " 失败，原因见提示");
                 Msg.Error(msg);
             }
         }

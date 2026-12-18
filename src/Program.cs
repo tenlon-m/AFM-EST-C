@@ -13,6 +13,9 @@ namespace AfmEst
 {
     static class Program
     {
+        // 从进程进入 Main 开始计时：用来量“双击图标到能用”的真实总耗时
+        public static readonly Stopwatch Boot = Stopwatch.StartNew();
+
         [STAThread]
         static int Main(string[] args)
         {
@@ -72,6 +75,7 @@ namespace AfmEst
                 if (args.Any(a => string.Equals(a, "--statustarget", StringComparison.OrdinalIgnoreCase))) form.StatusTargetTest = true;
                 if (args.Any(a => string.Equals(a, "--dataclean", StringComparison.OrdinalIgnoreCase))) form.DataCleanTest = true;
                 if (args.Any(a => string.Equals(a, "--aimodeltest", StringComparison.OrdinalIgnoreCase))) form.AiModelTest = true;
+                if (args.Any(a => string.Equals(a, "--ejectui", StringComparison.OrdinalIgnoreCase))) form.EjectUiTest = true;
                 for (int i = 0; i < args.Length - 1; i++)
                 {
                     if (string.Equals(args[i], "--aicmd", StringComparison.OrdinalIgnoreCase))
