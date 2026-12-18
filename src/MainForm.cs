@@ -266,6 +266,7 @@ namespace AfmEst
             _tree.DragOver += OnNavDragOver;
             _tree.DragLeave += delegate { HighlightNavDrop(null); };
             _tree.DragDrop += OnNavDrop;
+            _tree.ItemDrag += OnNavItemDrag;   // 反向：从导航树拖出文件夹到窗格目标文件夹
             _tree.AfterSelect += delegate (object s, TreeViewEventArgs e)
             {
                 if (NavSyncDebug && e.Node != null) Log.Info("[导航选中变化] " + e.Node.Text + " → " + Convert.ToString(e.Node.Tag) + " · 动作 " + e.Action);
@@ -541,6 +542,10 @@ namespace AfmEst
             }));
             tools.DropDownItems.Add(new ToolStripSeparator());
             tools.DropDownItems.Add(MenuItem("数据目录 / 清理...", "", delegate { DataJanitor.ShowDialog(this); }));
+            // 兜底入口：万一某个 U 盘被系统识别成“固定磁盘”，导航里不显示弹出项，也能从这里弹
+            var ejectMenu = new ToolStripMenuItem("弹出磁盘");
+            ejectMenu.DropDownOpening += delegate { FillEjectDiskMenu(ejectMenu); };
+            tools.DropDownItems.Add(ejectMenu);
             tools.DropDownItems.Add(MenuItem("设置...", "", delegate
             {
                 using (var dlg = new SettingsDialog()) dlg.ShowDialog(this);
@@ -1299,6 +1304,18 @@ namespace AfmEst
                 }));
                 menu.Items.Add(new ToolStripSeparator());
             }
+            // 直接把导航里的文件夹送到别的磁盘/文件夹：目标可以是任意盘符根，也可以是深层目录
+            if (isNormal && !IsDriveRootPath(path))
+            {
+                menu.Items.Add(new ToolStripSeparator());
+                menu.Items.Add(MenuItem("复制到…", "", delegate { NavCopyMoveTo(path, false); }));
+                menu.Items.Add(MenuItem("移动到…", "", delegate { NavCopyMoveTo(path, true); }));
+            }
+            if (isNormal && IsDriveRootPath(path) && DriveEject.IsRemovable(path))
+            {
+                menu.Items.Add(new ToolStripSeparator());
+                menu.Items.Add(MenuItem("弹出此磁盘", "", delegate { NavEjectDrive(path); }));
+            }
             if (isNormal || isShell)
             {
                 menu.Items.Add(MenuItem("复制路径", "", delegate
@@ -1361,6 +1378,185 @@ namespace AfmEst
                 Log.Info("手动刷新导航树（按钮 / 右键菜单 / F5）");
             }
             catch (Exception ex) { Log.Warn("刷新导航失败: " + ex.Message); }
+        }
+
+        // ------------------------------------------------------------ 导航节点：复制到 / 移动到 / 弹出磁盘
+        // 这个路径是不是磁盘根（"E:\" 这种）
+        static bool IsDriveRootPath(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            try
+            {
+                string full = Path.GetFullPath(path).TrimEnd('\\');
+                string root = Path.GetPathRoot(full);
+                return !string.IsNullOrEmpty(root)
+                       && string.Equals(root.TrimEnd('\\'), full, StringComparison.OrdinalIgnoreCase)
+                       && root.Length >= 2 && root[1] == ':';
+            }
+            catch { return false; }
+        }
+
+        // child 是否就是 parent 本身或在 parent 之下（防止把文件夹放进它自己内部）
+        static bool IsSameOrInside(string child, string parent)
+        {
+            if (string.IsNullOrEmpty(child) || string.IsNullOrEmpty(parent)) return false;
+            try
+            {
+                string c = Path.GetFullPath(child).TrimEnd('\\');
+                string p = Path.GetFullPath(parent).TrimEnd('\\');
+                if (string.Equals(c, p, StringComparison.OrdinalIgnoreCase)) return true;
+                return c.StartsWith(p + "\\", StringComparison.OrdinalIgnoreCase);
+            }
+            catch { return false; }
+        }
+
+        void NavCopyMoveTo(string path, bool move)
+        {
+            if (!Directory.Exists(path)) { Msg.Warn("这个位置现在打不开（可能刚被拔出或删除）。"); return; }
+            if (IsDriveRootPath(path)) { Msg.Warn("整个磁盘不能这样复制/移动，请进到盘里选中一个文件夹再操作。"); return; }
+
+            string name = Path.GetFileName(path.TrimEnd('\\'));
+            string start = null;
+            var other = ReferenceEquals(ActivePane, LeftPane) ? RightPane : LeftPane;
+            if (other != null && Directory.Exists(other.CurrentPath) && !IsSameOrInside(other.CurrentPath, path)) start = other.CurrentPath;
+            if (string.IsNullOrEmpty(start) && Directory.Exists(LeftPane.CurrentPath)) start = LeftPane.CurrentPath;
+
+            string title = move ? "移动到哪里" : "复制到哪里";
+            string hint = (move ? "把“" : "把“") + name + "”" + (move ? "移动" : "复制") + "到：磁盘根或任意文件夹都可以";
+            using (var dlg = new FolderPickerDialog(title, hint, start))
+            {
+                if (dlg.ShowDialog(this) != DialogResult.OK || string.IsNullOrEmpty(dlg.SelectedPath)) return;
+                string dest = dlg.SelectedPath;
+                if (!Directory.Exists(dest)) { Msg.Warn("目标位置已不存在。"); return; }
+                if (IsSameOrInside(dest, path))
+                {
+                    Msg.Warn("目标在“" + name + "”里面，这样会把文件夹放进它自己内部，已取消。\n请换一个目标位置。");
+                    return;
+                }
+                try
+                {
+                    FileTransfer.Run(this, new[] { path }, dest, move);
+                    Log.Info("[导航] " + (move ? "移动 " : "复制 ") + path + " → " + dest);
+                    if (_lblTarget != null) _lblTarget.Text = (move ? "已移动 " : "已复制 ") + name + " → " + dest;
+                }
+                catch (Exception ex) { Msg.Error(Msg.Friendly(ex, move ? "移动" : "复制")); }
+            }
+            LeftPane.RefreshKeepView();
+            RightPane.RefreshKeepView();
+            BuildNavTree();
+            SyncNavSelection();
+        }
+
+        void NavEjectDrive(string root)
+        {
+            string letter = root.TrimEnd('\\');
+            string msg;
+            // 固定盘（含被识别成固定盘的移动硬盘）不提供弹出：先说清原因，不做破坏性尝试
+            if (!DriveEject.IsRemovable(root))
+            {
+                DriveEject.Eject(root, out msg);
+                Msg.Warn(msg);
+                return;
+            }
+            if (!Msg.YesNo("确定弹出 " + letter + " 吗？\n\n弹出前请先关掉正在使用这个盘的程序（播放器、编辑器、其他资源管理器窗口）。")) return;
+            bool ok = DriveEject.Eject(root, out msg);
+            if (ok)
+            {
+                Log.Info("[磁盘] " + msg.Replace("\r\n", " "));
+                Msg.Info(msg);
+                if (ReferenceEquals(ActivePane, LeftPane) && IsSameOrInside(LeftPane.CurrentPath, root)) LeftPane.Navigate(FilePane.ComputerPath);
+                if (ReferenceEquals(ActivePane, RightPane) && IsSameOrInside(RightPane.CurrentPath, root)) RightPane.Navigate(FilePane.ComputerPath);
+                if (IsSameOrInside(LeftPane.CurrentPath, root)) LeftPane.Navigate(FilePane.ComputerPath);
+                if (IsSameOrInside(RightPane.CurrentPath, root)) RightPane.Navigate(FilePane.ComputerPath);
+                BuildNavTree();
+                SyncNavSelection();
+            }
+            else
+            {
+                Log.Warn("[磁盘] 弹出失败：" + msg.Replace("\r\n", " "));
+                Msg.Error(msg);
+            }
+        }
+
+        // 供窗格里的驱动器右键菜单复用（拔盘后同步导航树）
+        public void AfterDriveEjected()
+        {
+            BuildNavTree();
+            SyncNavSelection();
+        }
+
+        // 工具 → 弹出磁盘：列出所有盘符（可移动盘排在前面并标出），固定盘也列出来但会先提醒
+        void FillEjectDiskMenu(ToolStripMenuItem host)
+        {
+            host.DropDownItems.Clear();
+            var removable = new List<Tuple<string, string>>();
+            var fixedDisks = new List<Tuple<string, string>>();
+            try
+            {
+                foreach (var d in DriveInfo.GetDrives())
+                {
+                    string letter;
+                    try { letter = d.Name.TrimEnd('\\'); } catch { continue; }
+                    if (string.IsNullOrEmpty(letter)) continue;
+                    string label = "";
+                    try { label = d.IsReady ? d.VolumeLabel : ""; } catch { }
+                    string tip = string.IsNullOrEmpty(label) ? letter : letter + "  " + label;
+                    try
+                    {
+                        if (d.DriveType == DriveType.Removable) removable.Add(Tuple.Create(letter, tip + "（可移动）"));
+                        else if (d.DriveType == DriveType.CDRom) removable.Add(Tuple.Create(letter, tip + "（光驱）"));
+                        else if (d.DriveType == DriveType.Fixed) fixedDisks.Add(Tuple.Create(letter, tip + "（固定盘，通常无法弹出）"));
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+
+            if (removable.Count == 0 && fixedDisks.Count == 0)
+            {
+                host.DropDownItems.Add(new ToolStripMenuItem("（没有找到磁盘）") { Enabled = false });
+                return;
+            }
+            foreach (var t in removable)
+            {
+                string root = t.Item1;
+                host.DropDownItems.Add(new ToolStripMenuItem(t.Item2, null, delegate { NavEjectDrive(root + "\\"); }));
+            }
+            if (removable.Count > 0 && fixedDisks.Count > 0) host.DropDownItems.Add(new ToolStripSeparator());
+            foreach (var t in fixedDisks)
+            {
+                string root = t.Item1;
+                host.DropDownItems.Add(new ToolStripMenuItem(t.Item2, null, delegate { NavEjectDrive(root + "\\"); }));
+            }
+            if (removable.Count == 0)
+                host.DropDownItems.Add(new ToolStripMenuItem("提示：插上 U 盘后这里会出现可弹出的盘") { Enabled = false });
+        }
+
+        // 从导航树拖出一个文件夹到窗格（或另一个导航节点）：走与窗格内拖放完全相同的落地逻辑
+        void OnNavItemDrag(object sender, ItemDragEventArgs e)
+        {
+            var node = e.Item as TreeNode;
+            DataObject data = BuildNavDragData(node);
+            if (data == null) return;
+
+            // 拖动过程中别让树的选中项乱跳，松手后回到原处
+            TreeNode keep = _tree.SelectedNode;
+            try { _tree.DoDragDrop(data, DragDropEffects.Copy | DragDropEffects.Move); }
+            finally
+            {
+                try { if (keep != null && keep.TreeView != null) _tree.SelectedNode = keep; } catch { }
+            }
+        }
+
+        // 能拖的只有“真实文件夹”（盘符根、此电脑、网络、回收站这些不给拖）
+        DataObject BuildNavDragData(TreeNode node)
+        {
+            if (node == null) return null;
+            string tag = Convert.ToString(node.Tag);
+            if (string.IsNullOrEmpty(tag) || tag == FilePane.ComputerPath || ShellNamespace.IsShellPath(tag)) return null;
+            if (!Directory.Exists(tag)) return null;
+            if (IsDriveRootPath(tag)) return null;   // 整个盘拖动没有意义，避免误操作
+            return new DataObject(DataFormats.FileDrop, new[] { tag });
         }
 
         // ------------------------------------------------------------ 导航树接收拖放
@@ -1465,9 +1661,128 @@ namespace AfmEst
             t.Start();
         }
 
+        // --navez "<有东西的文件夹>"：核对导航节点新功能（复制到/移动到、拖出文件夹、弹出磁盘）
+        public string NavEzPath;
+
+        void RunNavEzTest()
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("导航节点新功能自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            try
+            {
+                Msg.Silent = true;
+                Msg.AutoYes = true;
+                TaskProgressForm.AutoRun = true;
+
+                string src = NavEzPath;
+                sb.AppendLine("源文件夹: " + src + "（存在 " + Directory.Exists(src) + "）");
+
+                // 1) 文件夹节点右键菜单里应当有“复制到…”与“移动到…”
+                TreeNode folderNode = Directory.Exists(src) ? LocateInTree(src) : null;
+                if (folderNode != null)
+                {
+                    var names = new List<string>();
+                    ContextMenuStrip m = BuildNavMenu(folderNode);
+                    foreach (ToolStripItem it in m.Items) if (!(it is ToolStripSeparator)) names.Add(it.Text);
+                    sb.AppendLine("文件夹节点菜单: " + string.Join(" / ", names.ToArray()));
+                    sb.AppendLine("  含“复制到…”：" + names.Contains("复制到…") + "；含“移动到…”：" + names.Contains("移动到…"));
+                    // 拖出数据：应当就是一个 FileDrop，内容是这条路径（窗格收到的就是它）
+                    DataObject drag = BuildNavDragData(folderNode);
+                    string dragText = "无（不可拖）";
+                    if (drag != null)
+                    {
+                        var arr = drag.GetData(DataFormats.FileDrop) as string[];
+                        dragText = arr == null ? "格式不对" : string.Join("、", arr);
+                    }
+                    sb.AppendLine("  拖出数据: " + dragText);
+                    m.Dispose();
+                }
+                else sb.AppendLine("文件夹节点菜单: （导航树里没找到这个节点，跳过）");
+
+                // 2) 磁盘根节点：判定 + 可移动盘菜单是否有“弹出此磁盘”
+                string sysRoot = Path.GetPathRoot(Environment.SystemDirectory);
+                sb.AppendLine("系统盘 " + sysRoot + " 是磁盘根：" + IsDriveRootPath(sysRoot) + "；可移动：" + DriveEject.IsRemovable(sysRoot));
+                TreeNode driveNode = LocateInTree(sysRoot);
+                if (driveNode != null)
+                {
+                    var names = new List<string>();
+                    ContextMenuStrip m = BuildNavMenu(driveNode);
+                    foreach (ToolStripItem it in m.Items) if (!(it is ToolStripSeparator)) names.Add(it.Text);
+                    sb.AppendLine("系统盘节点菜单: " + string.Join(" / ", names.ToArray()));
+                    sb.AppendLine("  含“弹出此磁盘”（固定盘应为 False）：" + names.Contains("弹出此磁盘"));
+                    sb.AppendLine("  盘符根可拖出（应为 False）：" + (BuildNavDragData(driveNode) != null));
+                    m.Dispose();
+                }
+                var removable = DriveEject.RemovableRoots();
+                sb.AppendLine("当前插入的可移动磁盘: " + (removable.Count == 0 ? "无" : string.Join("、", removable.ToArray())));
+                // 对真实插着的可移动盘：只核对菜单里有“弹出此磁盘”，绝不在自检里真弹
+                foreach (string r in removable)
+                {
+                    TreeNode rn = LocateInTree(r);
+                    if (rn == null) { sb.AppendLine("  " + r + " 导航节点: 未找到"); continue; }
+                    var names = new List<string>();
+                    ContextMenuStrip m = BuildNavMenu(rn);
+                    foreach (ToolStripItem it in m.Items) if (!(it is ToolStripSeparator)) names.Add(it.Text);
+                    sb.AppendLine("  " + r + " 节点菜单: " + string.Join(" / ", names.ToArray()));
+                    sb.AppendLine("    含“弹出此磁盘”（可移动盘应为 True）：" + names.Contains("弹出此磁盘") + "（自检不执行弹出）");
+                    m.Dispose();
+                }
+
+                // 3) 目标选择框能构造出来（不弹出，只验证不崩），并能定位到磁盘根与深层目录
+                try
+                {
+                    using (var pick = new FolderPickerDialog("自检", "自检用，不会显示", src))
+                    {
+                        string got = pick.ProbeStart();
+                        sb.AppendLine("目标选择框构造: 正常；定位到深层目录: " + got +
+                                      "（正确 " + string.Equals(got.TrimEnd('\\'), src.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase) + "）");
+                    }
+                    string anyDisk = removable.Count > 0 ? removable[0] : Path.GetPathRoot(Environment.SystemDirectory);
+                    using (var pick = new FolderPickerDialog("自检", "自检用，不会显示", anyDisk))
+                    {
+                        string got = pick.ProbeStart();
+                        sb.AppendLine("目标选择框定位到磁盘根: " + got +
+                                      "（正确 " + string.Equals(got.TrimEnd('\\'), anyDisk.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase) + "）");
+                    }
+                }
+                catch (Exception ex) { sb.AppendLine("目标选择框构造: 失败 " + ex.GetType().Name + " " + ex.Message); }
+
+                // 4) 走真实的拖放落地链路：把导航里的文件夹“投”到临时目标目录
+                string tempRoot = Path.Combine(Path.GetTempPath(), "afm-navez-" + DateTime.Now.ToString("HHmmss"));
+                string dest = Path.Combine(tempRoot, "目标");
+                Directory.CreateDirectory(dest);
+                try
+                {
+                    sb.AppendLine();
+                    sb.AppendLine("拖放落地测试：");
+                    string expect = Path.Combine(dest, Path.GetFileName(src.TrimEnd('\\')));
+                    RightPane.DropToFolder(new[] { src }, dest, false);   // 与从导航树拖到窗格松手是同一条路
+                    Pump(600);
+                    sb.AppendLine("  投到 " + dest);
+                    sb.AppendLine("  目标里出现了同名文件夹：" + Directory.Exists(expect));
+                    // 拖到自己内部必须被拒绝
+                    string inner = Path.Combine(src, "_自检_不该出现");
+                    if (Directory.Exists(inner)) Directory.Delete(inner, true);
+                    RightPane.DropToFolder(new[] { src }, src, false);
+                    Pump(300);
+                    sb.AppendLine("  拖进它自己内部：已拒绝（重名目录未产生：" + !Directory.Exists(Path.Combine(src, Path.GetFileName(src.TrimEnd('\\')))) + "）");
+                }
+                catch (Exception ex) { sb.AppendLine("  拖放落地测试失败: " + ex.GetType().Name + " " + ex.Message); }
+                finally
+                {
+                    try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, true); } catch { }
+                }
+            }
+            catch (Exception ex) { sb.AppendLine("自检异常: " + ex.GetType().Name + " " + ex.Message); }
+            sb.AppendLine();
+            sb.AppendLine("说明：弹出 U 盘需要真实插着的盘，这里只核对判定与菜单；"
+                          + "想真弹一次，插上 U 盘后右键盘符（导航或窗格）选“弹出此磁盘”。");
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "navez.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("[navez] " + sb.ToString().Replace("\r\n", " | "));
+        }
+
         // --dataclean：核对数据目录清理策略（会真的清理一次，并打印前后对照）
         public bool DataCleanTest;
-
         void RunDataCleanTest()
         {
           string report = Path.Combine(AppPaths.DataDir, "dataclean_out.txt");
@@ -3510,6 +3825,7 @@ namespace AfmEst
                 if (!string.IsNullOrEmpty(SongsTestPath)) { RunSongsTest(SongsTestPath); return; }
                 if (!string.IsNullOrEmpty(AiPlanText)) { RunAiPlanTest(AiPlanText); return; }
                 if (DataCleanTest) { RunDataCleanTest(); return; }
+                if (!string.IsNullOrEmpty(NavEzPath)) { RunNavEzTest(); return; }
                 if (AiModelTest) { RunAiModelTest(); return; }
                 if (!string.IsNullOrEmpty(PropOpenPath)) { RunPropOpenTest(PropOpenPath); return; }
                 if (!string.IsNullOrEmpty(NavDropTarget)) { RunNavDropTest(); return; }

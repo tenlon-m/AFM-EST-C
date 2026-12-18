@@ -2033,6 +2033,7 @@ namespace AfmEst
             if (files == null || files.Length == 0) return;
             if (string.IsNullOrEmpty(dest) || !Directory.Exists(dest)) { Msg.Warn("拖放目标文件夹已不存在，请刷新后重试。"); return; }
             string destDir = Path.GetFullPath(dest).TrimEnd('\\');
+            int selfDepth = 0;
             var sources = files.Where(delegate (string x)
             {
                 if (string.IsNullOrEmpty(x)) return false;
@@ -2040,12 +2041,26 @@ namespace AfmEst
                 {
                     string p = Path.GetFullPath(x).TrimEnd('\\');
                     // 丢掉“拖回自己原来所在文件夹”的项
-                    return !string.Equals(Path.GetDirectoryName(p), destDir, StringComparison.OrdinalIgnoreCase);
+                    if (string.Equals(Path.GetDirectoryName(p), destDir, StringComparison.OrdinalIgnoreCase)) return false;
+                    // 丢掉“把文件夹拖进它自己或它的子目录”——不拦会无限嵌套
+                    if (string.Equals(p, destDir, StringComparison.OrdinalIgnoreCase)
+                        || destDir.StartsWith(p + "\\", StringComparison.OrdinalIgnoreCase))
+                    {
+                        selfDepth++;
+                        return false;
+                    }
+                    return true;
                 }
                 catch { return false; }
             }).ToArray();
+            if (selfDepth > 0)
+            {
+                // 目标在源文件夹内部：单独说清楚，不要和“已经在这里”混为一谈
+                Msg.Warn("不能把文件夹放进它自己或它的子目录里，已跳过这些项目。");
+            }
             if (sources.Length == 0)
             {
+                if (selfDepth > 0) return;
                 // 与“粘贴到同一目录”的说法保持一致，并明确提示一次，避免用户以为拖放没生效
                 Msg.Info("这些项目已经在该文件夹里了，无需" + (move ? "移动" : "复制") + "。");
                 if (StatusMessage != null) StatusMessage("这些项目已经在该文件夹里了");
@@ -2229,6 +2244,10 @@ namespace AfmEst
                 menu.Items.Add(new ToolStripSeparator());
                 AddMenuItem(menu, "复制到文件夹...", delegate { CopyToFolder(false); });
                 AddMenuItem(menu, "移动到文件夹...", delegate { CopyToFolder(true); });
+                // 选中的是 U 盘根时，给一个“弹出”，省得再去任务栏找
+                bool singleDriveRoot = items.Count == 1 && items[0].IsDir && IsDriveRoot(items[0].FullPath);
+                if (singleDriveRoot && DriveEject.IsRemovable(items[0].FullPath))
+                    AddMenuItem(menu, "弹出此磁盘", delegate { EjectDrive(items[0].FullPath); });
                 AddMenuItem(menu, "解除文件占用...", delegate { UnlockSelected(); }, items.Any(x => !x.IsDir));
                 menu.Items.Add(new ToolStripSeparator());
                 var locate = new ToolStripMenuItem("打开所在的位置");
@@ -2238,6 +2257,58 @@ namespace AfmEst
                 AddMenuItem(menu, "属性", delegate { ShowPropertiesSelected(); }, true, false, "Alt+Enter");
             }
             return menu;
+        }
+
+        // 这个路径是不是磁盘根（"E:\"）
+        static bool IsDriveRoot(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return false;
+            try
+            {
+                string full = Path.GetFullPath(path).TrimEnd('\\');
+                string root = Path.GetPathRoot(full);
+                return !string.IsNullOrEmpty(root)
+                       && string.Equals(root.TrimEnd('\\'), full, StringComparison.OrdinalIgnoreCase)
+                       && root.Length >= 2 && root[1] == ':';
+            }
+            catch { return false; }
+        }
+
+        // 弹出 U 盘 / 移动介质，成功后把窗格从该盘挪开并同步导航
+        void EjectDrive(string root)
+        {
+            string letter = root.TrimEnd('\\');
+            string msg;
+            if (!DriveEject.IsRemovable(root))
+            {
+                DriveEject.Eject(root, out msg);
+                Msg.Warn(msg);
+                return;
+            }
+            if (!Msg.YesNo("确定弹出 " + letter + " 吗？\n\n弹出前请先关掉正在使用这个盘的程序（播放器、编辑器、其他资源管理器窗口）。")) return;
+            bool ok = DriveEject.Eject(root, out msg);
+            if (ok)
+            {
+                Log.Info("[磁盘] " + msg.Replace("\r\n", " "));
+                if (StatusMessage != null) StatusMessage("已弹出 " + letter);
+                // 还停在这个盘里就退到“此电脑”，否则一刷新就是一片空白
+                try
+                {
+                    if (!string.IsNullOrEmpty(_path) && _path.StartsWith(letter, StringComparison.OrdinalIgnoreCase)
+                        && (_path.Length == letter.Length || _path[letter.Length] == '\\'))
+                        Navigate(ComputerPath);
+                }
+                catch { }
+                RefreshAndNotify();
+                var form = FindForm() as MainForm;
+                if (form != null) form.AfterDriveEjected();
+                Msg.Info(msg);
+            }
+            else
+            {
+                Log.Warn("[磁盘] 弹出失败：" + msg.Replace("\r\n", " "));
+                Msg.Error(msg);
+            }
         }
 
         // shell 命名空间条目（CLSID 路径）交给资源管理器打开

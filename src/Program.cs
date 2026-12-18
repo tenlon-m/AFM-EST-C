@@ -102,6 +102,7 @@ namespace AfmEst
                     if (string.Equals(args[i], "--navtest", StringComparison.OrdinalIgnoreCase)) form.NavTestPath = args[i + 1];
                     if (string.Equals(args[i], "--navcheck", StringComparison.OrdinalIgnoreCase)) form.NavCheckPath = args[i + 1];
                     if (string.Equals(args[i], "--proptest", StringComparison.OrdinalIgnoreCase)) form.PropTestPath = args[i + 1];
+                    if (string.Equals(args[i], "--navez", StringComparison.OrdinalIgnoreCase)) form.NavEzPath = args[i + 1];
                     if (string.Equals(args[i], "--duptest", StringComparison.OrdinalIgnoreCase)) form.DupTestPath = args[i + 1];
                     if (string.Equals(args[i], "--songstest", StringComparison.OrdinalIgnoreCase)) form.SongsTestPath = args[i + 1];
                     if (string.Equals(args[i], "--aiplan", StringComparison.OrdinalIgnoreCase)) form.AiPlanText = args[i + 1];

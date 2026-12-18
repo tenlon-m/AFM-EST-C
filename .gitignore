@@ -52,3 +52,7 @@ AFM-EST-data/navtest.txt
 _commitmsg.txt
 # 每台机器自己的设置，不随仓库走
 AFM-EST-data/config.json
+
+navez.txt
+dataclean_out.txt
+aimodel.txt
