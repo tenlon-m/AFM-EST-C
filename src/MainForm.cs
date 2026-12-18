@@ -1784,6 +1784,109 @@ namespace AfmEst
         // --bigdir "<有几万个文件的目录>"：量“进入目录 → 全部显示”的耗时
         public string BigDirPath;
 
+        // --emptytest：只读统计回收站 + 演练进度窗并截图；--emptyreal 时真清一次并采样进度
+        public bool EmptyBinTest;
+        public bool EmptyReal;
+        public int EmptyOpCount;
+
+        void RunEmptyBinTest()
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("清空回收站自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            var drives = RecycleBinTool.Snapshot();
+            sb.AppendLine("有内容的回收站盘数：" + drives.Count);
+            foreach (var d in drives)
+                sb.AppendLine("  " + d.Root + "  " + d.Items.ToString("N0") + " 项  " + Fmt.Size(d.Bytes));
+            sb.AppendLine();
+            sb.AppendLine("---- 二次确认框文案 ----");
+            sb.AppendLine(drives.Count > 0 ? RecycleBinTool.Describe(drives) : "（回收站为空时的分支）");
+            sb.AppendLine();
+            sb.AppendLine("查询结论：数量/体积来自 SHQueryRecycleBin，只统计当前用户可见的项。");
+
+            string shotsDir = Path.Combine(AppPaths.ExeDir, "_shots");
+            string shot = Path.Combine(shotsDir, "emptyrecycle.png");
+            try
+            {
+                Directory.CreateDirectory(shotsDir);
+                var demo = drives.Count > 0 ? drives : new List<RecycleBinDrive> {
+                    new RecycleBinDrive { Root = @"C:\", Items = 128, Bytes = 3221225472L },
+                    new RecycleBinDrive { Root = @"D:\", Items = 3421, Bytes = 12884901888L } };
+                using (var f = new EmptyRecycleForm(demo))
+                {
+                    f.DryRun = true;
+                    f.StartPosition = FormStartPosition.Manual;
+                    f.Location = new Point(40, 40);
+                    f.TopMost = true;
+                    f.Show();
+                    f.Activate();
+                    Application.DoEvents();
+                    System.Threading.Thread.Sleep(760);
+                    Application.DoEvents();
+                    var r = f.Bounds;
+                    using (var bmp = new Bitmap(r.Width, r.Height))
+                    {
+                        using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(r.Left, r.Top, 0, 0, new Size(r.Width, r.Height));
+                        bmp.Save(shot, System.Drawing.Imaging.ImageFormat.Png);
+                    }
+                    sb.AppendLine("进度窗截图：" + shot);
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    while (f.Visible && sw.ElapsedMilliseconds < 12000) { Application.DoEvents(); System.Threading.Thread.Sleep(40); }
+                    f.AllowClose = true;
+                    if (f.Visible) f.Close();
+                }
+            }
+            catch (Exception ex) { sb.AppendLine("进度窗演练失败：" + ex.Message); }
+
+            // --emptyreal：真清一次回收站（会删掉当前回收站内容），每 5 秒采样一次进度，验证进度是否真实推进
+            if (EmptyReal)
+            {
+                sb.AppendLine();
+                sb.AppendLine("---- 真实清空（采样进度）----");
+                using (var f = new EmptyRecycleForm(drives))
+                {
+                    var samples = new System.Text.StringBuilder();
+                    var t = new System.Windows.Forms.Timer { Interval = 5000 };
+                    t.Tick += delegate { samples.AppendLine("  " + DateTime.Now.ToString("HH:mm:ss") + "  " + f.ProgressText); };
+                    t.Start();
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    f.ShowDialog(this);
+                    t.Stop();
+                    sb.Append(samples.ToString());
+                    sb.AppendLine("结果：" + f.Summary);
+                    sb.AppendLine("总耗时：" + sw.ElapsedMilliseconds + " ms");
+                }
+                sb.AppendLine("清完后 C 盘剩余：" + CountBinItems("C:") + " 项，D 盘剩余：" + CountBinItems("D:") + " 项");
+            }
+
+            // --emptyop N：在 UI 线程用 shell 枚举 + IFileOperation 删 N 项，验证逐项删除是否可行
+            if (EmptyOpCount > 0)
+            {
+                sb.AppendLine();
+                sb.AppendLine("---- 逐项删除实验（删 " + EmptyOpCount + " 项）----");
+                long before = CountBinItems("C:") + CountBinItems("D:");
+                sb.AppendLine("删除前总项数：" + before);
+                int hrEnum;
+                var items = RecycleBinTool.EnumRecycleItems(out hrEnum, EmptyOpCount);
+                sb.AppendLine("枚举 hr=0x" + hrEnum.ToString("X") + " 得到 " + items.Count + " 项");
+                int hrDel;
+                bool ok = RecycleBinTool.DeleteShellItems(items, out hrDel);
+                sb.AppendLine("删除 hr=0x" + hrDel.ToString("X") + " 未被取消=" + ok);
+                System.Threading.Thread.Sleep(1200);
+                long after = CountBinItems("C:") + CountBinItems("D:");
+                sb.AppendLine("删除后总项数：" + after + "  实际减少 " + (before - after));
+            }
+
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "emptytest.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("[emptytest] " + sb.ToString().Replace("\r\n", " "));
+        }
+
+        static long CountBinItems(string rootPrefix)
+        {
+            long items, bytes;
+            RecycleBinTool.QueryDrive(rootPrefix, out items, out bytes);
+            return items;
+        }
+
         // --pintest <文件或文件夹>：真在开始菜单建一个快捷方式、读回目标、再删掉
         public string PinTestPath;
 
@@ -2364,15 +2467,21 @@ namespace AfmEst
             try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "navcheck.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
         }
 
-        // 导航栏“清空回收站”：二次确认后调用系统 API，并刷新正停在回收站的窗格
+        // 导航栏“清空回收站”：先按盘统计数量与体积给确认框，再逐盘清空并显示进度
         void EmptyRecycleBinFromNav()
         {
-            if (!Msg.Confirm("确定要永久删除回收站中的全部内容吗？此操作不可撤销。")) return;
-            bool ok = ShellNamespace.EmptyRecycleBin(Handle);
-            if (!ok) { Msg.Info("回收站已经是空的，或清空失败。"); return; }
+            var drives = RecycleBinTool.Snapshot();
+            if (drives.Count == 0) { Msg.Info("回收站已经是空的。"); return; }
+            if (!Msg.Confirm(RecycleBinTool.Describe(drives))) return;
+
+            string summary = RecycleBinTool.EmptyAll(this, drives);
             foreach (var p in new[] { LeftPane, RightPane })
                 if (string.Equals(p.CurrentPath, ShellNamespace.Recycle, StringComparison.OrdinalIgnoreCase)) p.Refresh2();
+            try { BuildNavTree(); SyncNavSelection(); } catch { }
             UpdateStatus();
+            ShowStatusTip(summary, 12);
+            if (summary.IndexOf("失败", StringComparison.Ordinal) >= 0 || summary.IndexOf("取消", StringComparison.Ordinal) >= 0)
+                Msg.Warn(summary);
         }
 
         static string ShellArg(string path)
@@ -4156,6 +4265,7 @@ namespace AfmEst
                 if (AiTplIndex >= 0) { RunAiTemplateTest(AiTplIndex, AiTplFile, AiTplQuestion); return; }
                 if (!string.IsNullOrEmpty(AiUiQuestion)) { RunAiUiTest(AiUiQuestion); return; }
                 if (!string.IsNullOrEmpty(PasteTestPath)) { RunPasteTest(PasteTestPath); return; }
+                if (EmptyBinTest || EmptyReal || EmptyOpCount > 0) { RunEmptyBinTest(); return; }
                 if (!string.IsNullOrEmpty(AuditTestPath)) { RunAuditTest(AuditTestPath); return; }
                 if (!string.IsNullOrEmpty(DialogToShow))
                 {

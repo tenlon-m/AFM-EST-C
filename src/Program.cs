@@ -77,6 +77,16 @@ namespace AfmEst
                 if (args.Any(a => string.Equals(a, "--aimodeltest", StringComparison.OrdinalIgnoreCase))) form.AiModelTest = true;
                 if (args.Any(a => string.Equals(a, "--ejectui", StringComparison.OrdinalIgnoreCase))) form.EjectUiTest = true;
                 if (args.Any(a => string.Equals(a, "--undotest", StringComparison.OrdinalIgnoreCase))) form.UndoTest = true;
+                if (args.Any(a => string.Equals(a, "--emptytest", StringComparison.OrdinalIgnoreCase))) form.EmptyBinTest = true;
+                if (args.Any(a => string.Equals(a, "--emptyreal", StringComparison.OrdinalIgnoreCase))) form.EmptyReal = true;
+                for (int i = 0; i < args.Length - 1; i++)
+                {
+                    if (string.Equals(args[i], "--emptyop", StringComparison.OrdinalIgnoreCase))
+                    {
+                        int v;
+                        if (int.TryParse(args[i + 1], out v)) form.EmptyOpCount = v;
+                    }
+                }
                 for (int i = 0; i < args.Length - 1; i++)
                 {
                     if (string.Equals(args[i], "--aicmd", StringComparison.OrdinalIgnoreCase))

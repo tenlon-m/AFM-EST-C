@@ -1,0 +1,495 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Windows.Forms;
+
+namespace AfmEst
+{
+    /// <summary>某个磁盘的回收站占用（用系统 API 查，比遍历 shell 项快，也不用读 $RECYCLE.BIN）。</summary>
+    public class RecycleBinDrive
+    {
+        public string Root;      // C:\
+        public long Items;
+        public long Bytes;
+    }
+
+    /// <summary>
+    /// 清空回收站：先按盘统计数量与体积给确认框，再调系统 API 清空；
+    /// 系统 API 没有进度回调，这里每 250 ms 查一次各盘剩余量来还原真实进度。
+    /// </summary>
+    public static class RecycleBinTool
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        struct SHQUERYRBINFO
+        {
+            public int cbSize;
+            public long i64Size;
+            public long i64NumItems;
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        static extern int SHQueryRecycleBin(string pszRootPath, ref SHQUERYRBINFO pSHQueryRBInfo);
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+        static extern int SHEmptyRecycleBin(IntPtr hwnd, string pszRootPath, uint dwFlags);
+
+        const uint NOCONFIRMATION = 0x1, NOPROGRESSUI = 0x2, NOSOUND = 0x4;
+
+        /// <summary>查单个盘的回收站占用；失败返回 -1。</summary>
+        internal static void QueryDrive(string root, out long items, out long bytes)
+        {
+            items = -1; bytes = -1;
+            try
+            {
+                var info = new SHQUERYRBINFO();
+                info.cbSize = Marshal.SizeOf(typeof(SHQUERYRBINFO));
+                if (SHQueryRecycleBin(root, ref info) == 0) { items = info.i64NumItems; bytes = info.i64Size; }
+            }
+            catch { }
+        }
+
+        /// <summary>各盘回收站的项数与字节数（只返回有内容的盘，可移动盘也算）。</summary>
+        public static List<RecycleBinDrive> Snapshot()
+        {
+            var list = new List<RecycleBinDrive>();
+            DriveInfo[] drives;
+            try { drives = DriveInfo.GetDrives(); }
+            catch { return list; }
+            foreach (var d in drives)
+            {
+                try
+                {
+                    DriveType t = d.DriveType;
+                    if (t != DriveType.Fixed && t != DriveType.Removable) continue;
+                    long items, bytes;
+                    QueryDrive(d.Name, out items, out bytes);
+                    if (items <= 0) continue;
+                    list.Add(new RecycleBinDrive { Root = d.Name, Items = items, Bytes = Math.Max(0, bytes) });
+                }
+                catch { }
+            }
+            list.Sort(delegate (RecycleBinDrive a, RecycleBinDrive b) { return string.Compare(a.Root, b.Root, StringComparison.OrdinalIgnoreCase); });
+            return list;
+        }
+
+        /// <summary>确认框要显示的那段文字：总量 + 各盘分布 + 不可撤销提示。</summary>
+        public static string Describe(List<RecycleBinDrive> drives)
+        {
+            long items = 0, bytes = 0;
+            var roots = new List<string>();
+            foreach (var d in drives) { items += d.Items; bytes += d.Bytes; roots.Add(d.Root.TrimEnd('\\')); }
+            var sb = new StringBuilder();
+            sb.Append("回收站里共有 ").Append(items.ToString("N0")).Append(" 项，合计 ").Append(Fmt.Size(bytes)).Append("。\n");
+            if (drives.Count > 1)
+            {
+                sb.Append("分布：");
+                var parts = new List<string>();
+                foreach (var d in drives) parts.Add(d.Root.TrimEnd('\\') + " " + d.Items.ToString("N0") + " 项 · " + Fmt.Size(d.Bytes));
+                sb.Append(string.Join("，", parts.ToArray())).Append("\n");
+            }
+            else if (drives.Count == 1)
+            {
+                sb.Append("全部位于 ").Append(drives[0].Root.TrimEnd('\\')).Append("。\n");
+            }
+            sb.Append("\n清空后无法通过回收站还原。确定要永久删除吗？");
+            return sb.ToString();
+        }
+
+        /// <summary>清空并显示进度，返回一句话结果。</summary>
+        public static string EmptyAll(IWin32Window owner, List<RecycleBinDrive> drives)
+        {
+            if (drives == null || drives.Count == 0) return "回收站已经是空的。";
+            using (var form = new EmptyRecycleForm(drives))
+            {
+                form.ShowDialog(owner);
+                return form.Summary;
+            }
+        }
+
+        /// <summary>后台线程调用：清空全部回收站（系统只支持一次清全部，传单盘参数在本机会被静默忽略）。</summary>
+        internal static int EmptyAllNow()
+        {
+            try { return SHEmptyRecycleBin(IntPtr.Zero, null, NOCONFIRMATION | NOPROGRESSUI | NOSOUND); }
+            catch (Exception ex) { Log.Warn("清空回收站失败: " + ex.Message); return -1; }
+        }
+
+        // ---------- 逐项删除实验（shell 文件夹枚举 + IFileOperation） ----------
+        [ComImport, Guid("947aab5f-0a5c-4c13-b4d6-4bf7836fc9f8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IFileOperation
+        {
+            [PreserveSig] int Advise(IntPtr pfops, out uint pdwCookie);
+            [PreserveSig] int Unadvise(uint dwCookie);
+            [PreserveSig] int SetOperationFlags(uint dwOperationFlags);
+            [PreserveSig] int SetProgressMessage([MarshalAs(UnmanagedType.LPWStr)] string pszMessage);
+            [PreserveSig] int SetProgressDialog(IntPtr popd);
+            [PreserveSig] int SetProperties(IntPtr pproparray);
+            [PreserveSig] int SetOwnerWindow(uint hwndOwner);
+            [PreserveSig] int ApplyPropertiesToItem(IShellItem psiItem);
+            [PreserveSig] int ApplyPropertiesToItems(IntPtr punkItems);
+            [PreserveSig] int RenameItem(IShellItem psiItem, [MarshalAs(UnmanagedType.LPWStr)] string pszNewName, IntPtr pfopsItem);
+            [PreserveSig] int RenameItems(IntPtr pUnkItems, [MarshalAs(UnmanagedType.LPWStr)] string pszNewName);
+            [PreserveSig] int MoveItem(IShellItem psiItem, IShellItem psiDestinationFolder, [MarshalAs(UnmanagedType.LPWStr)] string pszNewName, IntPtr pfopsItem);
+            [PreserveSig] int MoveItems(IntPtr punkItems, IShellItem psiDestinationFolder);
+            [PreserveSig] int CopyItem(IShellItem psiItem, IShellItem psiDestinationFolder, [MarshalAs(UnmanagedType.LPWStr)] string pszCopyName, IntPtr pfopsItem);
+            [PreserveSig] int CopyItems(IntPtr punkItems, IShellItem psiDestinationFolder);
+            [PreserveSig] int DeleteItem(IShellItem psiItem, IntPtr pfopsItem);
+            [PreserveSig] int DeleteItems(IntPtr punkItems);
+            [PreserveSig] int NewItem(IShellItem psiDestinationFolder, uint dwFileAttributes, [MarshalAs(UnmanagedType.LPWStr)] string pszName, [MarshalAs(UnmanagedType.LPWStr)] string pszTemplateName, IntPtr pfopsItem);
+            [PreserveSig] int PerformOperations();
+            [PreserveSig] int GetAnyOperationsAborted(out bool pfAnyOperationsAborted);
+        }
+
+        [ComImport, Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IShellItem
+        {
+            [PreserveSig] int BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
+            [PreserveSig] int GetParent(out IShellItem ppsi);
+            [PreserveSig] int GetDisplayName(uint sigdnName, out IntPtr ppszName);
+            [PreserveSig] int GetAttributes(uint sfgaoMask, out uint psfgaoAttribs);
+            [PreserveSig] int Compare(IShellItem psi, uint hint, out int piOrder);
+        }
+
+        [ComImport, Guid("000214E6-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IShellFolder
+        {
+            [PreserveSig] int ParseDisplayName(IntPtr hwnd, IntPtr pbc, [MarshalAs(UnmanagedType.LPWStr)] string name, out uint eaten, out IntPtr pidl, ref uint attrs);
+            [PreserveSig] int EnumObjects(IntPtr hwnd, uint flags, out IEnumIDList list);
+            [PreserveSig] int BindToObject(IntPtr pidl, IntPtr pbc, ref Guid riid, out IntPtr ppv);
+            [PreserveSig] int BindToStorage(IntPtr pidl, IntPtr pbc, ref Guid riid, out IntPtr ppv);
+            [PreserveSig] int CompareIDs(IntPtr param, IntPtr pidl1, IntPtr pidl2);
+            [PreserveSig] int CreateViewObject(IntPtr hwnd, ref Guid riid, out IntPtr ppv);
+            [PreserveSig] int GetAttributesOf(uint cidl, IntPtr apidl, ref uint attrs);
+            [PreserveSig] int GetUIObjectOf(IntPtr hwnd, uint cidl, IntPtr apidl, ref Guid riid, IntPtr reserved, out IntPtr ppv);
+            [PreserveSig] int GetDisplayNameOf(IntPtr pidl, uint flags, IntPtr name);
+            [PreserveSig] int SetNameOf(IntPtr hwnd, IntPtr pidl, [MarshalAs(UnmanagedType.LPWStr)] string name, uint flags, out IntPtr pidlOut);
+        }
+
+        [ComImport, Guid("000214F2-0000-0000-C000-000000000046"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        internal interface IEnumIDList
+        {
+            [PreserveSig] int Next(uint celt, out IntPtr rgelt, out uint fetched);
+            [PreserveSig] int Skip(uint celt);
+            [PreserveSig] int Reset();
+            [PreserveSig] int Clone(out IEnumIDList copy);
+        }
+
+        [DllImport("shell32.dll")]
+        static extern int SHGetKnownFolderIDList(ref Guid rfid, uint flags, IntPtr token, out IntPtr pidl);
+
+        [DllImport("shell32.dll")]
+        static extern int SHBindToParent(IntPtr pidl, ref Guid riid, out IntPtr ppv, out IntPtr pidlLast);
+
+        [DllImport("shell32.dll")]
+        static extern int SHCreateItemFromIDList(IntPtr pidl, ref Guid riid, out IShellItem ppv);
+
+        /// <summary>枚举回收站所有项（IShellItem）。必须在有消息泵的线程调用。</summary>
+        internal static List<IShellItem> EnumRecycleItems(out int hrOut, int max)
+        {
+            var result = new List<IShellItem>();
+            hrOut = 0;
+            Guid fid = new Guid("B7534046-3ECB-4C18-BE4E-64CD4CB7D6AC");
+            IntPtr binPidl;
+            int hr = SHGetKnownFolderIDList(ref fid, 0, IntPtr.Zero, out binPidl);
+            if (hr != 0) { hrOut = hr; return result; }
+            Guid iidFolder = new Guid("000214E6-0000-0000-C000-000000000046");
+            IntPtr parent, child;
+            hr = SHBindToParent(binPidl, ref iidFolder, out parent, out child);
+            if (hr != 0) { hrOut = hr; return result; }
+            var parentFolder = (IShellFolder)Marshal.GetObjectForIUnknown(parent);
+            IntPtr binPtr;
+            Guid iid2 = iidFolder;
+            hr = parentFolder.BindToObject(child, IntPtr.Zero, ref iid2, out binPtr);
+            if (hr != 0) { hrOut = hr; return result; }
+            var binFolder = (IShellFolder)Marshal.GetObjectForIUnknown(binPtr);
+            IEnumIDList list;
+            hr = binFolder.EnumObjects(IntPtr.Zero, 0x20 | 0x40 | 0x2000, out list);
+            if (hr != 0) { hrOut = hr; return result; }
+            IntPtr pidlItem; uint fetched;
+            int guard = 0;
+            while ((max <= 0 || result.Count < max) && guard++ < 200000 &&
+                   list.Next(1, out pidlItem, out fetched) == 0 && fetched == 1)
+            {
+                Guid iidItem = new Guid("43826d1e-e718-42ee-bc55-a1e261c37bfe");
+                IShellItem item;
+                if (SHCreateItemFromIDList(pidlItem, ref iidItem, out item) == 0 && item != null) result.Add(item);
+            }
+            return result;
+        }
+
+        /// <summary>用 IFileOperation 删掉给定项；返回 true 表示没被中途取消。</summary>
+        internal static bool DeleteShellItems(List<IShellItem> items, out int hrOut)
+        {
+            hrOut = 0;
+            if (items == null || items.Count == 0) return true;
+            object opObj = Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("3ad05575-8857-4850-9277-11b85bdb8e09")));
+            var op = (IFileOperation)opObj;
+            int hr = op.SetOperationFlags(0x10 | 0x400);   // NOCONFIRMATION | NOERRORUI
+            if (hr != 0) { hrOut = hr; return false; }
+            foreach (var it in items)
+            {
+                hr = op.DeleteItem(it, IntPtr.Zero);
+                if (hr != 0) { hrOut = hr; return false; }
+            }
+            hr = op.PerformOperations();
+            bool aborted;
+            op.GetAnyOperationsAborted(out aborted);
+            hrOut = hr;
+            return !aborted;
+        }
+    }
+
+    /// <summary>跟随主题配色的进度条（系统 ProgressBar 只会画成绿色，和深色皮肤不搭）。</summary>
+    public class ThemeBar : Control
+    {
+        double _pct;
+        public double Pct
+        {
+            get { return _pct; }
+            set
+            {
+                if (value < 0) value = 0;
+                if (value > 1) value = 1;
+                if (Math.Abs(value - _pct) > 0.0004) { _pct = value; Invalidate(); }
+            }
+        }
+
+        public ThemeBar()
+        {
+            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.UserPaint | ControlStyles.ResizeRedraw, true);
+            Height = 18;
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            using (var b = new SolidBrush(Theme.P.SurfaceAlt)) g.FillRectangle(b, ClientRectangle);
+            int w = (int)Math.Round(ClientSize.Width * _pct);
+            if (w > 2)
+                using (var b = new SolidBrush(Theme.P.Accent)) g.FillRectangle(b, 0, 0, w, ClientSize.Height);
+            using (var p = new Pen(Theme.P.Border)) g.DrawRectangle(p, 0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
+        }
+    }
+
+    /// <summary>
+    /// 清空回收站的进度窗：进度 = 各盘剩余项数的下降量（系统 API 无回调，靠轮询还原），
+    /// 同时显示已用时间、速率与估算剩余时间。取消只能等本次系统调用返回。
+    /// </summary>
+    public class EmptyRecycleForm : Form
+    {
+        readonly List<RecycleBinDrive> _drives;
+        Label _lblTotal, _lblCurrent, _lblTime, _lblDone;
+        ThemeBar _bar;
+        Button _btnCancel;
+        System.Windows.Forms.Timer _timer;
+        volatile bool _cancel;
+        volatile bool _stopMon;
+        long _totalItems, _totalBytes;
+        readonly object _sync = new object();
+        long _liveItems, _liveBytes;      // 已清空项数/字节（监控线程写、UI 线程读）
+        DateTime _start;
+        public string Summary = "";
+        /// <summary>演练模式：只走界面流程、不真删（自检截图用）。</summary>
+        public bool DryRun;
+        public bool AllowClose;
+        /// <summary>给自检采样用：当前进度那一行。</summary>
+        public string ProgressText { get { return _lblDone == null ? "" : _lblDone.Text; } }
+
+        public EmptyRecycleForm(List<RecycleBinDrive> drives)
+        {
+            _drives = drives;
+            var roots = new List<string>();
+            foreach (var d in drives) { _totalItems += d.Items; _totalBytes += d.Bytes; roots.Add(d.Root.TrimEnd('\\')); }
+
+            Text = "正在清空回收站";
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            StartPosition = FormStartPosition.CenterParent;
+            MaximizeBox = false; MinimizeBox = false;
+            ShowInTaskbar = false;
+            ClientSize = new Size(560, 232);
+            Font = new Font("Microsoft YaHei UI", 9f);
+            BackColor = Theme.P.Window;
+            ForeColor = Theme.P.Text;
+
+            int y = 14;
+            _lblTotal = MakeLabel(16, y, 528, "共 " + _totalItems.ToString("N0") + " 项 · " + Fmt.Size(_totalBytes) + "（" + string.Join("、", roots.ToArray()) + "）"); y += 26;
+            _lblCurrent = MakeLabel(16, y, 528, "准备中…"); y += 28;
+            _bar = new ThemeBar { Left = 16, Top = y, Width = 528, Height = 18 };
+            Controls.Add(_bar); y += 30;
+            _lblTime = MakeLabel(16, y, 528, "已用 0 秒"); y += 24;
+            _lblDone = MakeLabel(16, y, 528, ""); y += 34;
+
+            _btnCancel = new Button { Text = "取消", Left = 464, Top = y, Width = 80, Height = 26 };
+            _btnCancel.Click += delegate { _cancel = true; _btnCancel.Enabled = false; _btnCancel.Text = "正在停止…"; };
+            Controls.Add(_btnCancel);
+
+            Controls.Add(_lblTotal);
+            Controls.Add(_lblCurrent);
+            Controls.Add(_lblTime);
+            Controls.Add(_lblDone);
+
+            Shown += delegate { StartWork(); };
+            FormClosing += delegate (object s, FormClosingEventArgs e) { if (!AllowClose && _timer != null && _timer.Enabled) e.Cancel = true; };
+        }
+
+        static Label MakeLabel(int x, int y, int w, string text)
+        {
+            return new Label { Left = x, Top = y, Width = w, Height = 20, Text = text, AutoEllipsis = true };
+        }
+
+        long RemainItems()
+        {
+            long remain = 0;
+            foreach (var d in _drives)
+            {
+                long it, by;
+                RecycleBinTool.QueryDrive(d.Root, out it, out by);
+                if (it > 0) remain += it;
+            }
+            return remain;
+        }
+
+        long RemainBytes()
+        {
+            long remain = 0;
+            foreach (var d in _drives)
+            {
+                long it, by;
+                RecycleBinTool.QueryDrive(d.Root, out it, out by);
+                if (by > 0) remain += by;
+            }
+            return remain;
+        }
+
+        void StartWork()
+        {
+            _start = DateTime.Now;
+            _timer = new System.Windows.Forms.Timer { Interval = 200 };
+            _timer.Tick += delegate { Tick(); };
+            _timer.Start();
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate { Run(); });
+        }
+
+        void SetLive(long items, long bytes)
+        {
+            lock (_sync) { _liveItems = items; _liveBytes = bytes; }
+        }
+
+        void GetLive(out long items, out long bytes)
+        {
+            lock (_sync) { items = _liveItems; bytes = _liveBytes; }
+        }
+
+        void Run()
+        {
+            _stopMon = false;
+            System.Threading.Thread mon = null;
+            if (!DryRun)
+            {
+                mon = new System.Threading.Thread(delegate ()
+                {
+                    while (!_stopMon)
+                    {
+                        long remain = RemainItems();
+                        long remainBytes = RemainBytes();
+                        long doneItems = _totalItems - remain;
+                        long doneBytes = _totalBytes - remainBytes;
+                        if (doneItems < 0) doneItems = 0;
+                        if (doneItems > _totalItems) doneItems = _totalItems;
+                        if (doneBytes < 0) doneBytes = 0;
+                        if (doneBytes > _totalBytes) doneBytes = _totalBytes;
+                        SetLive(doneItems, doneBytes);
+                        System.Threading.Thread.Sleep(250);
+                    }
+                });
+                mon.IsBackground = true;
+                mon.Start();
+            }
+
+            int hr;
+            if (DryRun)
+            {
+                for (int k = 1; k <= 12; k++)
+                {
+                    SetLive(_totalItems * k / 12, _totalBytes * k / 12);
+                    System.Threading.Thread.Sleep(160);
+                }
+                hr = 0;
+            }
+            else hr = RecycleBinTool.EmptyAllNow();
+
+            _stopMon = true;
+            if (mon != null) { try { mon.Join(900); } catch { } }
+
+            long leftItems = RemainItems();
+            long doneItems2 = Math.Max(0, _totalItems - Math.Max(0, leftItems));
+
+            var sb = new StringBuilder();
+            sb.Append("回收站清空完成：已删除 ").Append(doneItems2.ToString("N0")).Append(" 项");
+            long doneBytes2 = Math.Max(0, _totalBytes - Math.Max(0, RemainBytes()));
+            if (doneBytes2 > 0) sb.Append("，释放 ").Append(Fmt.Size(doneBytes2));
+            if (leftItems > 0)
+                sb.Append("；仍有 ").Append(leftItems.ToString("N0")).Append(" 项未能删除（可能被程序占用或权限不足），可稍后再试");
+            if (hr != 0 && hr != 1)
+                sb.Append("；系统返回 0x").Append(hr.ToString("X"));
+            if (_cancel) sb.Append("（已取消，只清了当前这一批）");
+            sb.Append("。耗时 ").Append(((DateTime.Now - _start).TotalSeconds).ToString("0.0")).Append(" 秒");
+            Summary = sb.ToString();
+
+            try
+            {
+                BeginInvoke(new Action(delegate
+                {
+                    if (_timer != null) _timer.Stop();
+                    // 停在“完成”状态 1 秒，让人看清结果，再自动关闭
+                    Text = "清空完成";
+                    _lblCurrent.Text = "完成";
+                    try { _bar.Pct = 1; } catch { }
+                    _lblTime.Text = "用时 " + FmtEta((DateTime.Now - _start).TotalSeconds);
+                    _btnCancel.Enabled = false;
+                    _btnCancel.Text = "完成";
+                    var t2 = new System.Windows.Forms.Timer { Interval = 900 };
+                    t2.Tick += delegate { t2.Stop(); AllowClose = true; Close(); };
+                    t2.Start();
+                }));
+            }
+            catch { }
+        }
+
+        void Tick()
+        {
+            double sec = (DateTime.Now - _start).TotalSeconds;
+            long doneItems, doneBytes;
+            GetLive(out doneItems, out doneBytes);
+            double pctReal = _totalItems <= 0 ? 1 : Math.Min(1, Math.Max(0, (double)doneItems / _totalItems));
+            _bar.Pct = pctReal;
+
+            _lblCurrent.Text = "正在清空回收站… 系统正在逐个删除，进度按剩余项数实时计算";
+            string eta;
+            if (doneItems <= 0)
+                eta = "预计剩余：计算中…";
+            else
+            {
+                double rate = doneItems / Math.Max(0.6, sec);          // 项/秒
+                double left = Math.Max(0, _totalItems - doneItems) / Math.Max(0.3, rate);
+                eta = "预计剩余：" + FmtEta(left) + "（" + rate.ToString("0.0") + " 项/秒）";
+            }
+            _lblTime.Text = "已用 " + FmtEta(sec) + "  ·  " + eta;
+            int pct = _totalItems <= 0 ? 100 : (int)Math.Min(100, doneItems * 100.0 / _totalItems);
+            _lblDone.Text = "已清空 " + pct + "%（" + doneItems.ToString("N0") + " / " + _totalItems.ToString("N0") + " 项 · "
+                + Fmt.Size(doneBytes) + " / " + Fmt.Size(_totalBytes) + "）";
+        }
+
+        static string FmtEta(double seconds)
+        {
+            if (seconds < 1) return "不到 1 秒";
+            if (seconds < 60) return "约 " + Math.Round(seconds) + " 秒";
+            int m = (int)(seconds / 60), s = (int)Math.Round(seconds % 60);
+            if (s == 60) { m++; s = 0; }
+            if (m < 60) return "约 " + m + " 分 " + s + " 秒";
+            return "约 " + (m / 60) + " 小时 " + (m % 60) + " 分";
+        }
+    }
+}
