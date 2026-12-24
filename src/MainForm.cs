@@ -1268,7 +1268,7 @@ namespace AfmEst
             menu.Show(_tree, _tree.PointToClient(Cursor.Position));
         }
 
-        // 自检：取某个导航节点的右键菜单项文字
+        // 自检：取某个导航节点的右键菜单项文字（带子菜单的写成“删除(移到回收站/永久删除…)”）
         public string NavMenuTexts(string nodeText)
         {
             foreach (TreeNode n in _tree.Nodes)
@@ -1277,7 +1277,18 @@ namespace AfmEst
                 if (hit == null) continue;
                 ContextMenuStrip m = BuildNavMenu(hit);
                 var names = new List<string>();
-                foreach (ToolStripItem it in m.Items) if (!(it is ToolStripSeparator)) names.Add(it.Text);
+                foreach (ToolStripItem it in m.Items)
+                {
+                    if (it is ToolStripSeparator) continue;
+                    var mi = it as ToolStripMenuItem;
+                    if (mi != null && mi.DropDownItems.Count > 0)
+                    {
+                        var subs = new List<string>();
+                        foreach (ToolStripItem s in mi.DropDownItems) if (!(s is ToolStripSeparator)) subs.Add(s.Text);
+                        names.Add(mi.Text + "(" + string.Join("/", subs.ToArray()) + ")");
+                    }
+                    else names.Add(it.Text);
+                }
                 return string.Join(" / ", names.ToArray());
             }
             return "";
@@ -1318,6 +1329,15 @@ namespace AfmEst
                 menu.Items.Add(new ToolStripSeparator());
                 menu.Items.Add(MenuItem("复制到…", "", delegate { NavCopyMoveTo(path, false); }));
                 menu.Items.Add(MenuItem("移动到…", "", delegate { NavCopyMoveTo(path, true); }));
+                menu.Items.Add(new ToolStripSeparator());
+                // 删除子菜单：导航里直接删掉这个文件夹/文件，不必先去窗格找到它
+                var del = new ToolStripMenuItem("删除");
+                var sub = new ThemedDropDown();
+                sub.Font = Font;
+                sub.Items.Add(MenuItem("移到回收站", "Delete", delegate { NavDelete(path, false); }));
+                sub.Items.Add(MenuItem("永久删除（不可撤销）", "Shift+Delete", delegate { NavDelete(path, true); }));
+                del.DropDown = sub;
+                menu.Items.Add(del);
             }
             if (isNormal && IsDriveRootPath(path) && DriveEject.IsRemovable(path))
             {
@@ -1454,6 +1474,157 @@ namespace AfmEst
             RightPane.RefreshKeepView();
             BuildNavTree();
             SyncNavSelection();
+        }
+
+        // ------------------------------------------------------------ 导航节点：删除
+        // 导航树里直接删文件夹/文件。统计目录内容放后台线程（大目录递归可能几百毫秒），
+        // 免得点下菜单又出现“未响应”；确认框里写清路径、内含文件数、合计体积。
+        void NavDelete(string path, bool permanent)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            if (IsDriveRootPath(path)) { Msg.Warn("整个磁盘不能这样删除。请进到盘里选中一个文件夹再操作。"); return; }
+
+            bool isDir = Directory.Exists(path);
+            if (!isDir && !File.Exists(path)) { Msg.Warn("“" + path + "”已经不存在了（可能刚被删除或所在磁盘已拔出）。"); return; }
+
+            string name = Path.GetFileName(path.TrimEnd('\\'));
+            if (string.IsNullOrEmpty(name)) name = path;
+            string parent = "";
+            try { parent = FsUtil.Parent(path.TrimEnd('\\')); } catch { }
+
+            new System.Threading.Thread(delegate ()
+            {
+                long files = 0, dirs = 0, bytes = 0;
+                bool truncated = false;
+                if (isDir) NavMeasure(path, out files, out dirs, out bytes, out truncated);
+                else { try { bytes = new FileInfo(path).Length; } catch { } }
+                try
+                {
+                    BeginInvoke(new Action(delegate
+                    {
+                        NavDeleteConfirm(path, name, parent, isDir, permanent, files, dirs, bytes, truncated);
+                    }));
+                }
+                catch { }
+            }) { IsBackground = true }.Start();
+        }
+
+        // 数一个目录里的文件数/文件夹数/体积，最多花 400 ms（超大目录只统计一部分，先给出量级）
+        static void NavMeasure(string dir, out long files, out long dirs, out long bytes, out bool truncated)
+        {
+            files = 0; dirs = 0; bytes = 0; truncated = false;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var stack = new Stack<string>();
+            stack.Push(dir);
+            while (stack.Count > 0)
+            {
+                if (sw.ElapsedMilliseconds > 400) { truncated = true; return; }
+                string cur = stack.Pop();
+                IEnumerable<string> entries;
+                try { entries = Directory.EnumerateFileSystemEntries(cur); }
+                catch { continue; }
+                foreach (var e in entries)
+                {
+                    if (sw.ElapsedMilliseconds > 400) { truncated = true; return; }
+                    try
+                    {
+                        if ((File.GetAttributes(e) & FileAttributes.Directory) != 0) { dirs++; stack.Push(e); }
+                        else { files++; try { bytes += new FileInfo(e).Length; } catch { } }
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        // 确认文案：删的是什么、在哪、里面有多少东西、能不能撤销
+        internal static string NavDeleteText(string name, string parent, bool isDir, bool permanent,
+            long files, long dirs, long bytes, bool truncated)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.Append(permanent ? "要永久删除“" + name + "”吗？" : "要把“" + name + "”移到回收站吗？");
+            sb.AppendLine().AppendLine();
+            sb.Append("位置：").Append(string.IsNullOrEmpty(parent) ? "（根目录）" : parent).AppendLine();
+            if (isDir)
+            {
+                sb.Append("内含：").Append(files.ToString("N0")).Append(" 个文件");
+                if (dirs > 0) sb.Append("、").Append(dirs.ToString("N0")).Append(" 个文件夹");
+                if (bytes > 0) sb.Append("，合计 ").Append(Fmt.Size(bytes));
+                if (truncated) sb.Append("\n（内容较多，只统计了一部分，实际可能更多）");
+            }
+            else sb.Append("大小：").Append(Fmt.Size(bytes));
+            sb.AppendLine().AppendLine();
+            sb.Append(permanent
+                ? "永久删除不进回收站，删除后无法用 Ctrl+Z 找回。"
+                : "删除后可在回收站里找回，也可以用 Ctrl+Z 撤销。");
+            return sb.ToString();
+        }
+
+        void NavDeleteConfirm(string path, string name, string parent, bool isDir, bool permanent,
+            long files, long dirs, long bytes, bool truncated)
+        {
+            string text = NavDeleteText(name, parent, isDir, permanent, files, dirs, bytes, truncated);
+            var r = MessageBox.Show(this, text, permanent ? "永久删除（不可撤销）" : "删除到回收站",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                permanent ? MessageBoxDefaultButton.Button2 : MessageBoxDefaultButton.Button1);
+            if (r != DialogResult.Yes) return;
+
+            NavDeleteExecute(path, permanent);
+        }
+
+        // 真正执行删除并刷新界面（自检直接调这个，跳过确认框）
+        internal bool NavDeleteExecute(string path, bool permanent)
+        {
+            bool isDir = Directory.Exists(path);
+            string name = Path.GetFileName(path.TrimEnd('\\'));
+            if (string.IsNullOrEmpty(name)) name = path;
+            string parent = "";
+            try { parent = FsUtil.Parent(path.TrimEnd('\\')); } catch { }
+
+            try
+            {
+                bool recycled = false;
+                if (permanent) FsUtil.DeletePermanent(new[] { path });
+                else
+                {
+                    if (!Native.Recycle(new[] { path }))
+                    {
+                        if (Msg.YesNo("无法移到回收站（可能是网络位置、权限不足或正被程序占用）。\n是否改为永久删除？"))
+                            FsUtil.DeletePermanent(new[] { path });
+                        else return false;
+                    }
+                    else recycled = true;
+                }
+                if (recycled) UndoStack.Push(new RecycleStep { Paths = new List<string> { path } });
+            }
+            catch (Exception ex) { Msg.Error(Msg.Friendly(ex, "删除")); return false; }
+
+            // 收藏夹里指向这个目录（或它下面）的快捷方式一并清掉，否则点进去只会报“打不开”
+            try
+            {
+                if (AppConfig.Favorites.RemoveAll(x => IsSameOrInside(x, path)) > 0) AppConfig.Save();
+            }
+            catch { }
+
+            // 窗格正停在被删目录里（或它的子目录里）时，先退回上一级，避免刷新时落到不存在的路径
+            string up = parent;
+            if (string.IsNullOrEmpty(up) || !Directory.Exists(up)) up = FilePane.ComputerPath;
+            foreach (var pane in new[] { LeftPane, RightPane })
+            {
+                try
+                {
+                    if (!string.IsNullOrEmpty(pane.CurrentPath) && IsSameOrInside(pane.CurrentPath, path))
+                        pane.Navigate(up);
+                }
+                catch { }
+            }
+
+            LeftPane.RefreshKeepView();
+            RightPane.RefreshKeepView();
+            try { BuildNavTree(); SyncNavSelection(); } catch { }
+            UpdateStatus();
+            ShowStatusTip((permanent ? "已永久删除 " : "已移到回收站 ") + name, 10);
+            Log.Info("[导航] " + (permanent ? "永久删除 " : "删除到回收站 ") + path);
+            return true;
         }
 
         void NavEjectDrive(string root)
@@ -2518,6 +2689,162 @@ namespace AfmEst
             Log.Info("[dctest] " + sb.ToString().Replace("\r\n", " "));
         }
 
+        // 导航右键“删除”自检：菜单项、确认文案、统计、真删与刷新（全程在临时目录里做）
+        void RunNavDeleteTest()
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("导航右键删除自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            sb.AppendLine("------------------------------------------------------------");
+            string root = @"D:\_navdel_test";
+            try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }
+
+            string folder = Path.Combine(root, "待删文件夹");
+            string sub = Path.Combine(folder, "子目录");
+            Directory.CreateDirectory(sub);
+            File.WriteAllText(Path.Combine(folder, "a.txt"), new string('a', 500));
+            File.WriteAllText(Path.Combine(folder, "b.txt"), new string('b', 500));
+            File.WriteAllText(Path.Combine(sub, "c.txt"), new string('c', 300));
+            sb.AppendLine("测试目录：" + folder);
+
+            // 1) 菜单项
+            var nodeReal = new TreeNode("t") { Tag = folder };
+            var menuReal = BuildNavMenu(nodeReal);
+            var texts = new List<string>();
+            ToolStripMenuItem delItem = null;
+            foreach (ToolStripItem it in menuReal.Items)
+            {
+                if (it is ToolStripSeparator) continue;
+                texts.Add(it.Text);
+                var mi = it as ToolStripMenuItem;
+                if (mi != null && mi.Text == "删除") delItem = mi;
+            }
+            sb.AppendLine();
+            sb.AppendLine("【1】普通文件夹节点菜单：" + string.Join(" / ", texts.ToArray()));
+            if (delItem == null) sb.AppendLine("  [失败] 菜单里没有“删除”");
+            else
+            {
+                var subs = new List<string>();
+                foreach (ToolStripItem s in delItem.DropDownItems) if (!(s is ToolStripSeparator)) subs.Add(s.Text);
+                sb.AppendLine("  删除子菜单：" + string.Join(" / ", subs.ToArray()));
+                sb.AppendLine("  " + (subs.Count == 2 && subs[0].IndexOf("移到回收站") >= 0 && subs[1].IndexOf("永久删除") >= 0
+                    ? "[通过] 子菜单含「移到回收站」「永久删除」" : "[失败] 删除子菜单项不对"));
+            }
+
+            string[] noDelete = { "D:\\", FilePane.ComputerPath, ShellNamespace.Recycle };
+            foreach (var p in noDelete)
+            {
+                var mm = BuildNavMenu(new TreeNode("x") { Tag = p });
+                bool has = false;
+                foreach (ToolStripItem it in mm.Items) if (it.Text == "删除") has = true;
+                sb.AppendLine("  " + p + " → 有删除项：" + has + (has ? "  [失败] 这类位置不该给删除" : "  [通过]"));
+            }
+
+            // 2) 统计与确认文案
+            long files, dirs, bytes; bool truncated;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            NavMeasure(folder, out files, out dirs, out bytes, out truncated);
+            sw.Stop();
+            sb.AppendLine();
+            sb.AppendLine("【2】NavMeasure：文件 " + files + " / 文件夹 " + dirs + " / 体积 " + bytes + " 字节 / 用时 " + sw.ElapsedMilliseconds + " ms"
+                + "（预期 3 / 1 / 1300）" + (files == 3 && dirs == 1 && bytes == 1300 ? "  [通过]" : "  [失败]"));
+            string txt = NavDeleteText("待删文件夹", @"D:\_navdel_test", true, false, files, dirs, bytes, false);
+            sb.AppendLine("  确认框文案：");
+            foreach (var line in txt.Split(new[] { "\r\n" }, StringSplitOptions.None))
+                if (line.Length > 0) sb.AppendLine("    " + line);
+
+            // 3) 窗格停在被删目录里 → 删完退回上级
+            LeftPane.Navigate(sub);
+            System.Threading.Thread.Sleep(300);
+            Application.DoEvents();
+            string before = LeftPane.CurrentPath;
+            bool ok = NavDeleteExecute(folder, true);
+            System.Threading.Thread.Sleep(200);
+            Application.DoEvents();
+            string after = LeftPane.CurrentPath;
+            sb.AppendLine();
+            sb.AppendLine("【3】真删（永久删除，测试目录）：");
+            sb.AppendLine("  删除前窗格：" + before);
+            sb.AppendLine("  删除后窗格：" + after + "（应为上一级 " + root + "）");
+            sb.AppendLine("  目录已消失：" + !Directory.Exists(folder) + "，返回 " + ok);
+            sb.AppendLine("  " + (!Directory.Exists(folder) && ok && string.Equals(after.TrimEnd('\\'), root, StringComparison.OrdinalIgnoreCase)
+                ? "[通过] 删除成功且窗格退回上级" : "[失败] 删除或回退不对"));
+
+            // 4) 导航里已不存在该节点
+            sb.AppendLine();
+            string menuAfter = NavMenuTexts("待删文件夹");
+            sb.AppendLine("【4】删后导航里同名字符串：" + (string.IsNullOrEmpty(menuAfter) ? "（已无此节点）  [通过]" : menuAfter + "  [需检查]"));
+
+            try { Directory.Delete(root, true); } catch { }
+            sb.AppendLine();
+            sb.AppendLine("测试目录已清理：" + !Directory.Exists(root));
+
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "navdeltest.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("[navdeltest] " + sb.ToString().Replace("\r\n", " | "));
+            Close();
+        }
+
+        // 截图：导航右键里的“删除”子菜单长什么样（自检用，不删任何东西）
+        public bool NavDeleteUi;
+        public bool NavDeleteUiDark;
+        void RunNavDeleteUi()
+        {
+            if (NavDeleteUiDark) Theme.Set("dark");
+            var sb = new System.Text.StringBuilder();
+            string shots = Path.Combine(AppPaths.ExeDir, "_shots");
+            try { Directory.CreateDirectory(shots); } catch { }
+            string root = @"D:\_navdel_ui";
+            try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }
+            string folder = Path.Combine(root, "示例文件夹");
+            Directory.CreateDirectory(folder);
+            File.WriteAllText(Path.Combine(folder, "报告.docx"), "x");
+            File.WriteAllText(Path.Combine(folder, "数据.xlsx"), "yy");
+
+            var menu = BuildNavMenu(new TreeNode("t") { Tag = folder });
+            menu.Show(this, new Point(140, 140));
+            Application.DoEvents();
+
+            var t = new System.Windows.Forms.Timer { Interval = 700 };
+            t.Tick += delegate
+            {
+                t.Stop();
+                ToolStripMenuItem del = null;
+                foreach (ToolStripItem it in menu.Items) if (it.Text == "删除") del = it as ToolStripMenuItem;
+                if (del != null)
+                {
+                    del.ShowDropDown();
+                    Application.DoEvents();
+                    System.Threading.Thread.Sleep(500);
+                    Application.DoEvents();
+                    try
+                    {
+                        Rectangle r = menu.Bounds;
+                        if (del.DropDown.Visible) r = Rectangle.Union(r, del.DropDown.Bounds);
+                        using (var bmp = new Bitmap(r.Width, r.Height))
+                        {
+                            using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(r.Left, r.Top, 0, 0, r.Size);
+                            bmp.Save(Path.Combine(shots, NavDeleteUiDark ? "navdelete_dark.png" : "navdelete.png"), System.Drawing.Imaging.ImageFormat.Png);
+                        }
+                        sb.AppendLine("截图：_shots\\" + (NavDeleteUiDark ? "navdelete_dark.png" : "navdelete.png") + "（" + r.Width + "x" + r.Height + "）");
+                        sb.AppendLine("子菜单已展开：" + del.DropDown.Visible
+                            + "，" + del.DropDown.GetType().Name
+                            + "，BackColor=" + del.DropDown.BackColor.Name);
+                    }
+                    catch (Exception ex) { sb.AppendLine("截图失败：" + ex.Message); }
+                    del.DropDown.Close();
+                }
+                else sb.AppendLine("没找到“删除”菜单项");
+
+                menu.Close();
+                menu.Dispose();
+                try { Directory.Delete(root, true); } catch { }
+                sb.AppendLine("测试目录已清理：" + !Directory.Exists(root));
+                try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "navdelui.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+                Log.Info("[navdelui] " + sb.ToString().Replace("\r\n", " "));
+                Close();
+            };
+            t.Start();
+        }
+
         void RunUpdateTest()
         {
             var sb = new System.Text.StringBuilder();
@@ -2616,6 +2943,7 @@ namespace AfmEst
 
         // --uishot：截标题栏（版本号）与关于窗口，供人工核对排版
         public bool UiShot;
+        public bool NavDeleteTest;
 
         void RunUiShot()
         {
@@ -4711,6 +5039,8 @@ namespace AfmEst
                 if (EmptyBinTest || EmptyReal || EmptyOpCount > 0) { RunEmptyBinTest(); return; }
                 if (DcTest) { RunDcTest(); return; }
                 if (UpdateTest) { RunUpdateTest(); return; }
+                if (NavDeleteTest) { RunNavDeleteTest(); return; }
+                if (NavDeleteUi) { RunNavDeleteUi(); return; }
                 if (UiShot) { RunUiShot(); return; }
                 if (EmptyFlowTest) { RunEmptyFlowTest(); return; }
                 if (ProbeUiShot) { RunProbeUiShot(); return; }

@@ -592,12 +592,45 @@ namespace AfmEst
 
         protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
         {
-            using (var b = new SolidBrush(Theme.P.Toolbar)) e.Graphics.FillRectangle(b, e.AffectedBounds);
+            // 子菜单（下拉）里 AffectedBounds 常常只覆盖条目区，剩下的边框区会被系统画成白色，
+            // 所以直接铺满整块可见区域，深色主题下才不会突然冒出一块白底
+            using (var b = new SolidBrush(Theme.P.Toolbar)) e.Graphics.FillRectangle(b, e.Graphics.ClipBounds);
+        }
+
+        protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
+        {
+            // 只有下拉菜单画边框；顶部菜单栏本来就不该有圈边框
+            if (!(e.ToolStrip is ToolStripDropDown)) return;
+            using (var p = new Pen(Theme.P.Border))
+                e.Graphics.DrawRectangle(p, 0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1);
         }
 
         protected override void OnRenderImageMargin(ToolStripRenderEventArgs e)
         {
             using (var b = new SolidBrush(Theme.P.Surface)) e.Graphics.FillRectangle(b, e.AffectedBounds);
+        }
+    }
+
+    /// <summary>
+    /// 主题色的二级菜单（下拉子菜单）。系统自带的 ToolStripDropDownMenu 在深色主题下会画成白底，
+    /// 所以这里自己铺底色，并把渲染器固定成主题渲染器。
+    /// </summary>
+    public class ThemedDropDown : ToolStripDropDownMenu
+    {
+        public ThemedDropDown()
+        {
+            ShowImageMargin = false;
+            ShowCheckMargin = false;
+            Renderer = new FlatMenuRenderer();
+            BackColor = Theme.P.Toolbar;
+            ForeColor = Theme.P.Text;
+            Padding = new Padding(0, 2, 0, 2);
+        }
+
+        protected override void OnPaintBackground(PaintEventArgs e)
+        {
+            using (var b = new SolidBrush(Theme.P.Toolbar)) e.Graphics.FillRectangle(b, ClientRectangle);
+            using (var p = new Pen(Theme.P.Border)) e.Graphics.DrawRectangle(p, 0, 0, Width - 1, Height - 1);
         }
     }
 
