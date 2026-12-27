@@ -475,10 +475,181 @@ namespace AfmEst
                 Navigate(string.IsNullOrEmpty(up) ? ComputerPath : up);
                 return;
             }
-            int top = -1;
-            try { if (List.TopItem != null) top = List.TopItem.Index; } catch { }
+            // 记“顶行”的路径而不是行号：重排/过滤后行号会变，路径不会变
+            _pendingTopPath = TopPath();
+            if (string.IsNullOrEmpty(_pendingTopPath)) _pendingTopPath = FocusedPath();
             Refresh2();
-            if (top > 0 && top < List.Items.Count) { try { List.EnsureVisible(top); } catch { } }
+            TryRestoreTop();
+        }
+
+        // 当前视口最上面那一行的路径（增量填充/分组视图下也可靠）
+        string TopPath()
+        {
+            try
+            {
+                if (List.Items.Count == 0) return null;
+                var top = List.TopItem;
+                if (top != null)
+                {
+                    var f = top.Tag as FileItem;
+                    if (f != null) return f.FullPath;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        ListViewItem FindListItem(string fullPath)
+        {
+            if (string.IsNullOrEmpty(fullPath)) return null;
+            try
+            {
+                foreach (ListViewItem it in List.Items)
+                {
+                    var f = it.Tag as FileItem;
+                    if (f != null && string.Equals(f.FullPath, fullPath, StringComparison.OrdinalIgnoreCase)) return it;
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        // 把视口恢复成“刷新前那一行仍在最上面”。用 TopItem 直接定位，
+        // 而不是 EnsureVisible（后者只保证“可见”，会把选中项挤到可视区最后一行）
+        bool TryRestoreTop()
+        {
+            if (string.IsNullOrEmpty(_pendingTopPath)) return false;
+            var it = FindListItem(_pendingTopPath);
+            if (it == null) return false;
+            try { List.TopItem = it; } catch { try { it.EnsureVisible(); } catch { } }
+            _pendingTopPath = null;
+            return true;
+        }
+
+        // 目录内容是否真的变了（供窗口重新激活时做轻量校验，避免每次切回窗口都重建列表）
+        public bool ContentChanged()
+        {
+            if (IsDisposed) return false;
+            if (_path == ComputerPath || ShellNamespace.IsShellPath(_path)) return false;
+            if (!Directory.Exists(_path)) return true;
+            try
+            {
+                var di = new DirectoryInfo(_path);
+                DateTime stamp = di.LastWriteTimeUtc;
+                int n = 0;
+                foreach (var dummy in di.EnumerateFileSystemInfos()) n++;
+                return n != _dirEntryCount || stamp != _dirStamp;
+            }
+            catch { return false; }
+        }
+
+        // 自检（--scrollkeep）：把列表滚到中段、选中中间某行，再刷新，看视口和选中项是否还在原处
+        string _slogFile;
+        void Slog(string s)
+        {
+            try { File.AppendAllText(_slogFile, s + "\r\n", System.Text.Encoding.UTF8); } catch { }
+        }
+
+        public string RunScrollKeepTest(string dir)
+        {
+            var sb = new System.Text.StringBuilder();
+            _slogFile = Path.Combine(AppPaths.DataDir, "scrollkeep.txt");
+            void Add(string s) { sb.AppendLine(s); Slog(s); }
+            Add("窗格视口保持自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            try
+            {
+                Add("步骤1 打开目录…");
+                Navigate(dir);
+                WaitFill();
+                Add("步骤2 行数 " + List.Items.Count + "（扫描到 " + _dirEntryCount + " 项）");
+                if (List.Items.Count < 1800) { Add("行数不足 1800，无法测中段，跳过"); return sb.ToString(); }
+
+                Add("步骤3 滚到中段…");
+                try { List.TopItem = List.Items[1500]; } catch (Exception ex) { Add("设置 TopItem 失败: " + ex.Message); }
+                var target = List.Items[1505];
+                target.Selected = true;
+                target.Focused = true;
+                string topBefore = TopPath();
+                int topBeforeIdx = TopIndex();
+                int selBeforeIdx = target.Index;
+                Add("刷新前：顶行 index=" + topBeforeIdx + "（" + topBefore + "），选中 index=" + selBeforeIdx + "（" + ((FileItem)target.Tag).Name + "）");
+
+                Add("步骤4 刷新（保视口）…");
+                RefreshKeepView();
+                WaitFill();
+
+                string topAfter = TopPath();
+                int topAfterIdx = TopIndex();
+                var selNow = List.FocusedItem;
+                int selAfterIdx = selNow == null ? -1 : selNow.Index;
+                Add("刷新后：顶行 index=" + topAfterIdx + "（" + topAfter + "），选中 index=" + selAfterIdx + "（" + (selNow == null ? "空" : ((FileItem)selNow.Tag).Name) + "）");
+
+                bool ok1 = string.Equals(topBefore, topAfter, StringComparison.OrdinalIgnoreCase);
+                bool ok2 = topBeforeIdx == topAfterIdx;
+                bool ok3 = selNow != null && selAfterIdx == selBeforeIdx && selNow.Selected;
+                bool ok4 = selNow != null && RowVisible(selNow);
+                Add("");
+                Add((ok1 ? "[通过] " : "[失败] ") + "顶行路径保持不变");
+                Add((ok2 ? "[通过] " : "[失败] ") + "顶行行号不变（视口没有被拉回顶部）");
+                Add((ok3 ? "[通过] " : "[失败] ") + "选中项仍是同一行且仍选中");
+                Add((ok4 ? "[通过] " : "[失败] ") + "选中项仍在可视区内（没被挤到末行或跑出屏幕）");
+
+                Add("步骤5 轻量校验…");
+                bool changed = ContentChanged();
+                int topBefore2 = TopIndex();
+                if (changed) RefreshKeepView();
+                Add("");
+                Add("轻量校验 ContentChanged()=" + changed + "（内容没变时应为 False）");
+                Add((!changed && TopIndex() == topBefore2 ? "[通过] " : "[失败] ") + "内容未变时不刷新，顶行 index 仍为 " + topBefore2 + " → " + TopIndex());
+            }
+            catch (Exception ex) { Add("自检异常：" + ex); }
+            return sb.ToString();
+        }
+
+        void WaitFill()
+        {            long deadline = Environment.TickCount + 120000;
+            while (FillPending && Environment.TickCount < deadline)
+            {
+                System.Windows.Forms.Application.DoEvents();
+                System.Threading.Thread.Sleep(20);
+            }
+        }
+
+        // 截图用：把列表停在中段并选中其中一行（证明视口没被拉回顶部）
+        public void ShowMidViewport(string dir)
+        {
+            Navigate(dir);
+            WaitFill();
+            try
+            {
+                if (List.Items.Count > 1600)
+                {
+                    List.TopItem = List.Items[1500];
+                    var it = List.Items[1505];
+                    it.Selected = true;
+                    it.Focused = true;
+                }
+            }
+            catch { }
+            try { List.Focus(); } catch { }
+            System.Windows.Forms.Application.DoEvents();
+        }
+
+        int TopIndex()
+        {
+            try { return List.TopItem == null ? -1 : List.TopItem.Index; } catch { return -1; }
+        }
+
+        bool RowVisible(ListViewItem it)
+        {
+            try
+            {
+                Rectangle r = it.Bounds;
+                if (r.Height <= 0) return false;
+                Rectangle c = List.ClientRectangle;
+                return r.Bottom > c.Top && r.Top < c.Bottom;
+            }
+            catch { return false; }
         }
 
         protected override void Dispose(bool disposing)
@@ -685,7 +856,9 @@ namespace AfmEst
             return false;
         }
 
-        public void SelectPath(string fullPath)
+        public void SelectPath(string fullPath) { SelectPath(fullPath, true); }
+
+        public void SelectPath(string fullPath, bool ensureVisible)
         {
             foreach (ListViewItem it in List.Items)
             {
@@ -694,7 +867,7 @@ namespace AfmEst
                 {
                     it.Selected = true;
                     it.Focused = true;
-                    it.EnsureVisible();
+                    if (ensureVisible) it.EnsureVisible();
                     return;
                 }
             }
@@ -714,6 +887,8 @@ namespace AfmEst
             string path = _path;
             List<string> selected = GetSelectedPaths();
             string focused = List.FocusedItem == null ? null : ((FileItem)List.FocusedItem.Tag).FullPath;
+            // 重建列表会让滚动条回到顶部；先把当前顶行的路径记下来，重建后原样放回去
+            if (string.IsNullOrEmpty(_pendingTopPath)) { _pendingTopPath = TopPath(); if (string.IsNullOrEmpty(_pendingTopPath)) _pendingTopPath = focused; }
 
             if (path == ComputerPath)
             {
@@ -752,11 +927,14 @@ namespace AfmEst
 
             List<FileItem> result = new List<FileItem>();
             string error = null;
+            int scanned = 0;
             try
             {
                 var di = new DirectoryInfo(path);
+                _dirStamp = di.LastWriteTimeUtc;
                 foreach (var fsi in di.EnumerateFileSystemInfos())
                 {
+                    scanned++;
                     try
                     {
                         bool hidden = (fsi.Attributes & (FileAttributes.Hidden | FileAttributes.System)) != 0;
@@ -786,6 +964,7 @@ namespace AfmEst
             catch (Exception ex) { error = ex.Message; }
 
             if (ver != _loadVersion) return;
+            _dirEntryCount = scanned;
             ApplyItems(result, selected, focused);
             if (error != null && StatusMessage != null) StatusMessage("无法读取目录：" + error);
             if (!AppConfig.ShowHidden)
@@ -853,6 +1032,9 @@ namespace AfmEst
         List<string> _fillSelected;
         string _fillFocused;
         int _fillVersion;
+        string _pendingTopPath;          // 刷新后要恢复的“顶行”路径（null=不恢复）
+        DateTime _dirStamp;              // 上次读到的目录修改时间（轻量变化校验用）
+        int _dirEntryCount = -1;         // 上次扫描到的目录项总数（含隐藏项）
 
         void ApplyItems(List<FileItem> items, List<string> selected, string focused)
         {
@@ -873,6 +1055,8 @@ namespace AfmEst
 
             ApplyViewMode();
             RestoreSelection(selected, focused);
+            TryRestoreTop();              // 先恢复选中（不滚动），再把刷新前的顶行放回最上面
+            if (items.Count <= FillFirst) _pendingTopPath = null;   // 没有续填了，没恢复上就不用再等
             RaiseSelection();
             UpdateCounts();
 
@@ -912,7 +1096,9 @@ namespace AfmEst
                     if (fi != null && set.Contains(fi.FullPath)) it.Selected = true;
                 }
             }
-            if (focused != null) SelectPath(focused);
+            // 这里不滚动：视口位置统一由 TryRestoreTop 负责，
+            // 否则 EnsureVisible 会把选中项顶到可视区最后一行、看起来像“跳回顶部”
+            if (focused != null) SelectPath(focused, false);
         }
 
         void StartIncrementalFill(List<FileItem> items, int start, List<string> selected, string focused)
@@ -957,6 +1143,7 @@ namespace AfmEst
             }
             _fillTimer.Stop();
             RestoreSelection(_fillSelected, _fillFocused);
+            if (!TryRestoreTop()) _pendingTopPath = null;   // 顶行项已被删掉就不必再等
             UpdateCounts();
             if (AppConfig.ViewMode == "thumb") StartThumbnails();   // 缩略图等行都加完再取
             _fillItems = null;

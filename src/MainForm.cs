@@ -139,11 +139,31 @@ namespace AfmEst
         }
 
         bool _uiReady;
+        System.Windows.Forms.Timer _activateTimer;
 
         void OnFormActivated()
         {
             if (!_uiReady || IsDisposed) return;
-            RefreshAllVisible();
+            // 以前每次切回窗口都整表重建两个窗格：大目录要卡几秒，还会把滚动位置和选中项冲掉。
+            // 现在改成延迟片刻后做“轻量校验”：目录项数/修改时间变了才真的刷新。
+            if (_activateTimer == null)
+            {
+                _activateTimer = new System.Windows.Forms.Timer { Interval = 300 };
+                _activateTimer.Tick += delegate
+                {
+                    _activateTimer.Stop();
+                    if (IsDisposed) return;
+                    try
+                    {
+                        if (LeftPane.ContentChanged()) LeftPane.RefreshKeepView();
+                        if (RightPane.ContentChanged()) RightPane.RefreshKeepView();
+                        UpdateStatus();
+                    }
+                    catch (Exception ex) { Log.Warn("激活后校验失败: " + ex.Message); }
+                };
+            }
+            _activateTimer.Stop();
+            _activateTimer.Start();
         }
 
         // 保留选中项与滚动位置刷新两侧窗格，并同步导航树里对应节点的子目录
@@ -2124,9 +2144,128 @@ namespace AfmEst
             Log.Info("[bigdir] " + sb.ToString().Replace("\r\n", " "));
         }
 
-        void RunEjectUiTest()
+        // --scrollkeep：造 3000 个文件，滚到中段选中一行再刷新，验证视口与选中项不被冲掉
+        public bool ScrollKeepTest;
+        void RunScrollKeepTest()
         {
+            string dir = @"D:\_scrollkeep_test";
             var sb = new System.Text.StringBuilder();
+            string log = Path.Combine(AppPaths.DataDir, "scrollkeep.txt");
+            Action<string> add = delegate (string s) { try { File.AppendAllText(log, s + "\r\n", System.Text.Encoding.UTF8); } catch { } };
+            try { File.WriteAllText(log, "", System.Text.Encoding.UTF8); } catch { }
+            try
+            {
+                add("步骤0 准备 3000 个文件… " + dir);
+                if (Directory.Exists(dir)) { try { Directory.Delete(dir, true); } catch { } }
+                Directory.CreateDirectory(dir);
+                for (int i = 1; i <= 3000; i++) File.WriteAllText(Path.Combine(dir, "test" + i.ToString("0000") + ".txt"), "");
+                add("步骤0 完成");
+                Pump(200);
+                sb.Append(LeftPane.RunScrollKeepTest(dir));
+            }
+            catch (Exception ex) { sb.AppendLine("自检异常：" + ex); }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "scrollkeep.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("[scrollkeep] " + sb.ToString().Replace("\r\n", " "));
+            try { LeftPane.Navigate(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)); } catch { }
+            try { Directory.Delete(dir, true); } catch { }
+            Close();
+        }
+
+        // --navjump：导航到深层目录后，反复同步定位，验证导航树不会自己滚动、选中不会被换成镜像节点
+        public bool NavJumpTest;        void RunNavJumpTest()
+        {
+            string root = @"D:\_navjump\a\b\c";
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("导航树点击稳定性自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            try
+            {
+                Directory.CreateDirectory(root);
+                Pump(200);
+                LeftPane.Navigate(root);
+                Pump(1200);                                  // 等 BeginInvoke 里的导航同步跑完
+
+                TreeNode sel = _tree.SelectedNode;
+                string tag1 = sel == null ? "" : Convert.ToString(sel.Tag).TrimEnd('\\');
+                int top1 = sel == null ? -1 : sel.Bounds.Top;
+                sb.AppendLine("导航到 " + root + " 后：选中=" + (sel == null ? "(空)" : sel.Text) + " → " + tag1 + "，节点顶边 y=" + top1);
+                bool okSel = string.Equals(tag1, root.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
+                sb.AppendLine((okSel ? "[通过] " : "[失败] ") + "导航选中就是当前目录（没停在父层）");
+
+                int moved = 0, swapped = 0;
+                for (int i = 0; i < 5; i++)
+                {
+                    SyncNavSelectionNow(0);
+                    Pump(80);
+                    TreeNode n2 = _tree.SelectedNode;
+                    if ((n2 == null ? -1 : n2.Bounds.Top) != top1) moved++;
+                    if (!ReferenceEquals(n2, sel)) swapped++;
+                }
+                sb.AppendLine("再连续定位 5 次：树位移次数=" + moved + "（期望 0），选中被换掉次数=" + swapped + "（期望 0）");
+                sb.AppendLine((moved == 0 ? "[通过] " : "[失败] ") + "重复定位不会让导航树自己滚动（点击落点不再漂移）");
+                sb.AppendLine((swapped == 0 ? "[通过] " : "[失败] ") + "重复定位不会把选中换成同一路径的另一个节点");
+
+                // 模拟用户点同一节点两次：第一次跳转并展开，第二次折叠；两次点击的落点节点必须一致
+                TreeNode again = _tree.SelectedNode;
+                int topA = again == null ? -1 : again.Bounds.Top;
+                ApplyNavClick(again, false);
+                Pump(300);
+                int topB = _tree.SelectedNode == null ? -1 : _tree.SelectedNode.Bounds.Top;
+                ApplyNavClick(_tree.SelectedNode, true);
+                Pump(300);
+                int topC = _tree.SelectedNode == null ? -1 : _tree.SelectedNode.Bounds.Top;
+                sb.AppendLine("点击同一节点：点击前 y=" + topA + "，展开后 y=" + topB + "，折叠后 y=" + topC);
+                sb.AppendLine((Math.Abs(topB - topA) <= 26 ? "[通过] " : "[失败] ") + "展开自身不把被点的节点挪走（位移 ≤ 1 行）");
+            }
+            catch (Exception ex) { sb.AppendLine("自检异常：" + ex); }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "navjump.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("[navjump] " + sb.ToString().Replace("\r\n", " "));
+            try { LeftPane.Navigate(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)); } catch { }
+            try { Directory.Delete(@"D:\_navjump", true); } catch { }
+            Close();
+        }
+
+        // --scrollkeepui：作为截图证据——窗格停在中段、选中其中一行，导航树同时定位在当前目录
+        public bool ScrollKeepUi;
+        void RunScrollKeepUi()
+        {
+            string dir = @"D:\_scrollkeep_ui";
+            string shots = Path.Combine(AppPaths.ExeDir, "_shots");
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("视口保持截图自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            try
+            {
+                if (Directory.Exists(dir)) { try { Directory.Delete(dir, true); } catch { } }
+                Directory.CreateDirectory(dir);
+                for (int i = 1; i <= 3000; i++) File.WriteAllText(Path.Combine(dir, "test" + i.ToString("0000") + ".txt"), "");
+                Pump(200);
+                LeftPane.SetActive(true);
+                LeftPane.ShowMidViewport(dir);
+                Pump(900);
+                sb.AppendLine("左窗格目录：" + LeftPane.CurrentPath);
+                sb.AppendLine("导航选中：" + (_tree.SelectedNode == null ? "(空)" : _tree.SelectedNode.Text + " → " + Convert.ToString(_tree.SelectedNode.Tag)));
+                if (!Directory.Exists(shots)) Directory.CreateDirectory(shots);
+                try
+                {
+                    Rectangle r = Bounds;
+                    using (var bmp = new Bitmap(r.Width, r.Height))
+                    {
+                        using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(r.Left, r.Top, 0, 0, r.Size);
+                        bmp.Save(Path.Combine(shots, "scrollkeep.png"), System.Drawing.Imaging.ImageFormat.Png);
+                    }
+                    sb.AppendLine("截图：_shots\\scrollkeep.png（" + r.Width + "x" + r.Height + "）");
+                }
+                catch (Exception ex) { sb.AppendLine("截图失败：" + ex.Message); }
+            }
+            catch (Exception ex) { sb.AppendLine("自检异常：" + ex); }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "scrollkeepui.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Log.Info("[scrollkeepui] " + sb.ToString().Replace("\r\n", " "));
+            try { LeftPane.Navigate(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)); } catch { }
+            try { Directory.Delete(dir, true); } catch { }
+            Close();
+        }
+
+        void RunEjectUiTest()
+        {            var sb = new System.Text.StringBuilder();
             sb.AppendLine("弹出磁盘 · 提示与刷新 自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
             var roots = DriveEject.RemovableRoots();
             string root = roots.Count > 0 ? roots[0] : null;
@@ -3357,7 +3496,14 @@ namespace AfmEst
             TreeNode hit = LocateInTree(path);
             if (NavSyncDebug) Log.Info("[导航同步] 尝试 " + attempt + " 路径=" + path + " 命中=" + (hit == null ? "(空)" : hit.Text + " → " + Convert.ToString(hit.Tag)));
             if (hit == null) return;
-            if (!ReferenceEquals(_tree.SelectedNode, hit)) _tree.SelectedNode = hit;
+            if (ReferenceEquals(_tree.SelectedNode, hit))
+            {
+                // 树里已经选在这个目录上：不要再选中、不要再居中滚动。
+                // 用户点导航的瞬间路径就已对齐，这时再滚一次就会表现成“树自己跳了、下一次点偏”。
+                if (NavSyncDebug) Log.Info("[导航同步] 已是当前选中，保持不动");
+                return;
+            }
+            _tree.SelectedNode = hit;
             // 以“树上真正选中的节点”为准：父节点还没展开时，设进去的深层节点会被系统换成可见祖先
             TreeNode now = _tree.SelectedNode;
             bool exact = now != null && string.Equals(Convert.ToString(now.Tag).TrimEnd('\\'), path.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
@@ -3403,15 +3549,26 @@ namespace AfmEst
                 if (first.Top > clientH * 0.18 && first.Bottom < clientH * 0.82) return;
 
                 int target = clientH / 2;
-                for (int i = 0; i < 300; i++)
+                // 逐行发送 WM_VSCROLL 时每一行都会重绘，肉眼看到的就是“树在抖”。
+                // 先关掉重绘、滚到位后再打开并整体重画一次，只看到最终位置。
+                Native.SendMessage(_tree.Handle, 0x000B /*WM_SETREDRAW*/, IntPtr.Zero, IntPtr.Zero);
+                try
                 {
-                    Rectangle r = NavNodeRect(node);
-                    if (r.IsEmpty || r.Height <= 0) break;
-                    int mid = (r.Top + r.Bottom) / 2;
-                    int slack = Math.Max(4, r.Height / 2);
-                    if (mid > target + slack) { Native.SendMessage(_tree.Handle, 0x0115 /*WM_VSCROLL*/, (IntPtr)1 /*SB_LINEDOWN*/, IntPtr.Zero); continue; }
-                    if (mid < target - slack) { Native.SendMessage(_tree.Handle, 0x0115, (IntPtr)0 /*SB_LINEUP*/, IntPtr.Zero); continue; }
-                    break;
+                    for (int i = 0; i < 300; i++)
+                    {
+                        Rectangle r = NavNodeRect(node);
+                        if (r.IsEmpty || r.Height <= 0) break;
+                        int mid = (r.Top + r.Bottom) / 2;
+                        int slack = Math.Max(4, r.Height / 2);
+                        if (mid > target + slack) { Native.SendMessage(_tree.Handle, 0x0115 /*WM_VSCROLL*/, (IntPtr)1 /*SB_LINEDOWN*/, IntPtr.Zero); continue; }
+                        if (mid < target - slack) { Native.SendMessage(_tree.Handle, 0x0115, (IntPtr)0 /*SB_LINEUP*/, IntPtr.Zero); continue; }
+                        break;
+                    }
+                }
+                finally
+                {
+                    Native.SendMessage(_tree.Handle, 0x000B, (IntPtr)1, IntPtr.Zero);
+                    _tree.Invalidate();
                 }
             }
             catch { }
@@ -3435,20 +3592,34 @@ namespace AfmEst
             string norm = path.TrimEnd('\\');
             TreeNode best = null;
             string bestTag = null;
-            var stack = new Stack<TreeNode>();
-            foreach (TreeNode n in _tree.Nodes) stack.Push(n);
-            while (stack.Count > 0)
+            // 先看当前选中的节点：收藏夹和“此电脑”下可能是同一路径的两份节点，
+            // 从当前选中出发就不会在两者之间来回跳（这是“点导航树会闪”的另一个来源）
+            TreeNode cur0 = _tree.SelectedNode;
+            string tag0 = cur0 == null ? null : Convert.ToString(cur0.Tag).TrimEnd('\\');
+            if (!string.IsNullOrEmpty(tag0) && tag0 != FilePane.ComputerPath
+                && (string.Equals(tag0, norm, StringComparison.OrdinalIgnoreCase)
+                    || norm.StartsWith(tag0 + "\\", StringComparison.OrdinalIgnoreCase)))
             {
-                TreeNode n = stack.Pop();
-                string tag = Convert.ToString(n.Tag);
-                if (!string.IsNullOrEmpty(tag) && tag != FilePane.ComputerPath)
+                best = cur0;
+                bestTag = tag0;
+            }
+            if (best == null)
+            {
+                var stack = new Stack<TreeNode>();
+                foreach (TreeNode n in _tree.Nodes) stack.Push(n);
+                while (stack.Count > 0)
                 {
-                    string t = tag.TrimEnd('\\');
-                    bool match = string.Equals(t, norm, StringComparison.OrdinalIgnoreCase)
-                        || norm.StartsWith(t + "\\", StringComparison.OrdinalIgnoreCase);
-                    if (match && (bestTag == null || t.Length > bestTag.Length)) { best = n; bestTag = t; }
+                    TreeNode n = stack.Pop();
+                    string tag = Convert.ToString(n.Tag);
+                    if (!string.IsNullOrEmpty(tag) && tag != FilePane.ComputerPath)
+                    {
+                        string t = tag.TrimEnd('\\');
+                        bool match = string.Equals(t, norm, StringComparison.OrdinalIgnoreCase)
+                            || norm.StartsWith(t + "\\", StringComparison.OrdinalIgnoreCase);
+                        if (match && (bestTag == null || t.Length > bestTag.Length)) { best = n; bestTag = t; }
+                    }
+                    foreach (TreeNode c in n.Nodes) stack.Push(c);
                 }
-                foreach (TreeNode c in n.Nodes) stack.Push(c);
             }
             if (best == null) return null;
 
@@ -5010,6 +5181,9 @@ namespace AfmEst
                 if (EjectUiTest) { RunEjectUiTest(); return; }
                 if (UndoTest) { RunUndoTest(); return; }
                 if (!string.IsNullOrEmpty(BigDirPath)) { RunBigDirTest(); return; }
+                if (ScrollKeepTest) { RunScrollKeepTest(); return; }
+                if (NavJumpTest) { RunNavJumpTest(); return; }
+                if (ScrollKeepUi) { RunScrollKeepUi(); return; }
                 if (!string.IsNullOrEmpty(PinTestPath)) { RunPinTest(); return; }
                 if (AiModelTest) { RunAiModelTest(); return; }
                 if (!string.IsNullOrEmpty(PropOpenPath)) { RunPropOpenTest(PropOpenPath); return; }

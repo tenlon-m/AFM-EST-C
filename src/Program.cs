@@ -90,6 +90,9 @@ namespace AfmEst
                 if (args.Any(a => string.Equals(a, "--navdelui", StringComparison.OrdinalIgnoreCase))) form.NavDeleteUi = true;
                 if (args.Any(a => string.Equals(a, "--navdeluidark", StringComparison.OrdinalIgnoreCase))) { form.NavDeleteUi = true; form.NavDeleteUiDark = true; }
                 if (args.Any(a => string.Equals(a, "--probetime", StringComparison.OrdinalIgnoreCase))) form.ProbeTest = true;
+                if (args.Any(a => string.Equals(a, "--scrollkeep", StringComparison.OrdinalIgnoreCase))) form.ScrollKeepTest = true;
+                if (args.Any(a => string.Equals(a, "--navjump", StringComparison.OrdinalIgnoreCase))) form.NavJumpTest = true;
+                if (args.Any(a => string.Equals(a, "--scrollkeepui", StringComparison.OrdinalIgnoreCase))) form.ScrollKeepUi = true;
                 if (args.Any(a => string.Equals(a, "--updateapply", StringComparison.OrdinalIgnoreCase))) form.UpdateApply = true;
                 for (int i = 0; i < args.Length - 1; i++)
                 {
@@ -131,6 +134,8 @@ namespace AfmEst
                     if (string.Equals(args[i], "--proptest", StringComparison.OrdinalIgnoreCase)) form.PropTestPath = args[i + 1];
                     if (string.Equals(args[i], "--navez", StringComparison.OrdinalIgnoreCase)) form.NavEzPath = args[i + 1];
                     if (string.Equals(args[i], "--bigdir", StringComparison.OrdinalIgnoreCase)) form.BigDirPath = args[i + 1];
+                    if (string.Equals(args[i], "--scrollkeep", StringComparison.OrdinalIgnoreCase)) form.ScrollKeepTest = true;
+                    if (string.Equals(args[i], "--navjump", StringComparison.OrdinalIgnoreCase)) form.NavJumpTest = true;
                     if (string.Equals(args[i], "--pintest", StringComparison.OrdinalIgnoreCase)) form.PinTestPath = args[i + 1];
                     if (string.Equals(args[i], "--duptest", StringComparison.OrdinalIgnoreCase)) form.DupTestPath = args[i + 1];
                     if (string.Equals(args[i], "--songstest", StringComparison.OrdinalIgnoreCase)) form.SongsTestPath = args[i + 1];
