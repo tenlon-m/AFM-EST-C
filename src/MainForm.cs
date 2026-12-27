@@ -112,8 +112,7 @@ namespace AfmEst
 
         public MainForm()
         {
-            Text = AppInfo.Title;
-            StartPosition = FormStartPosition.CenterScreen;
+            Text = AppInfo.Title;            StartPosition = FormStartPosition.CenterScreen;
             AutoScaleDimensions = new SizeF(96F, 96F);
             AutoScaleMode = AutoScaleMode.Dpi;
             MinimumSize = new Size(980, 620);
@@ -127,10 +126,13 @@ namespace AfmEst
             KeyPreview = true;
             Icon = LoadAppIcon();
 
+            SuspendLayout();
             BuildUi();
             Theme.Set(AppConfig.Theme);
             Theme.Apply(this);
             ApplyThemeToAll();
+            ResumeLayout(false);
+            PerformLayout();
 
             Load += OnLoaded;
             FormClosing += OnClosing;
@@ -1600,6 +1602,26 @@ namespace AfmEst
             string parent = "";
             try { parent = FsUtil.Parent(path.TrimEnd('\\')); } catch { }
 
+            // 窗格正停在被删目录里（或它的子目录里）时，必须“先”退回上一级再删：
+            // 窗格自己的目录监视/预览会锁住那个目录，Windows 会拒绝删除，删不掉又走不到下面那段回退，
+            // 于是什么也没发生（本机自检 --navdeltest 就是这么失败的：目录已消失 False）。
+            string up = parent;
+            if (string.IsNullOrEmpty(up) || !Directory.Exists(up)) up = FilePane.ComputerPath;
+            bool movedAway = false;
+            foreach (var pane in new[] { LeftPane, RightPane })
+            {
+                try
+                {
+                    if (!string.IsNullOrEmpty(pane.CurrentPath) && IsSameOrInside(pane.CurrentPath, path))
+                    {
+                        pane.Navigate(up);
+                        movedAway = true;
+                    }
+                }
+                catch { }
+            }
+            if (movedAway) { Application.DoEvents(); System.Threading.Thread.Sleep(60); }
+
             try
             {
                 bool recycled = false;
@@ -1625,15 +1647,13 @@ namespace AfmEst
             }
             catch { }
 
-            // 窗格正停在被删目录里（或它的子目录里）时，先退回上一级，避免刷新时落到不存在的路径
-            string up = parent;
-            if (string.IsNullOrEmpty(up) || !Directory.Exists(up)) up = FilePane.ComputerPath;
+            // 再兜一次：删除过程中可能有窗格又跳回了被删目录（异步导航/预览），这里确保都退到上级
             foreach (var pane in new[] { LeftPane, RightPane })
             {
                 try
                 {
                     if (!string.IsNullOrEmpty(pane.CurrentPath) && IsSameOrInside(pane.CurrentPath, path))
-                        pane.Navigate(up);
+                        pane.Navigate(Directory.Exists(up) ? up : FilePane.ComputerPath);
                 }
                 catch { }
             }
@@ -2913,6 +2933,8 @@ namespace AfmEst
             string menuAfter = NavMenuTexts("待删文件夹");
             sb.AppendLine("【4】删后导航里同名字符串：" + (string.IsNullOrEmpty(menuAfter) ? "（已无此节点）  [通过]" : menuAfter + "  [需检查]"));
 
+            // 收尾：窗格还停在测试根目录里会把自己锁住，先离开再删
+            try { LeftPane.Navigate(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)); Application.DoEvents(); } catch { }
             try { Directory.Delete(root, true); } catch { }
             sb.AppendLine();
             sb.AppendLine("测试目录已清理：" + !Directory.Exists(root));
@@ -5027,7 +5049,37 @@ namespace AfmEst
         {
             // 启动耗时逐段记日志：以后一旦“启动未响应”，看日志就知道卡在哪一步
             var swAll = System.Diagnostics.Stopwatch.StartNew();
+            Log.Info("[启动] 窗口已显示(Shown) 总计 " + Program.Boot.ElapsedMilliseconds + " ms");
             var sw = System.Diagnostics.Stopwatch.StartNew();
+
+            // 布局必须在窗口出现的第一帧就正确：以前这几行放在 BeginInvoke 之后，
+            // 首帧会露出“导航栏只剩一条、功能面板空白、地址栏没画”的畸形布局。
+            // 而且要先做（几毫秒），再做图标/导航树/主题这些耗时步骤，否则第一帧还是歪的
+            SuspendLayout();
+            _rootSplit.SuspendLayout();
+            _navSplit.SuspendLayout();
+            _panesSplit.SuspendLayout();
+            try
+            {
+                _rootSplit.Panel2Collapsed = !AppConfig.ShowFunctionPanel;
+                _panesSplit.Panel2Collapsed = !AppConfig.ShowSecondPane;
+                _navVisible = AppConfig.NavVisible;
+                _navSplit.Panel1Collapsed = !_navVisible;
+                if (AppConfig.WinMaximized) WindowState = FormWindowState.Maximized;
+            }
+            finally
+            {
+                _panesSplit.ResumeLayout(false);
+                _navSplit.ResumeLayout(false);
+                _rootSplit.ResumeLayout(false);
+                ResumeLayout(false);
+            }
+            PerformLayout();
+            _rootSplit.PerformLayout();
+            ApplySplitterPositions();
+            Log.Info("[启动] 布局已应用 导航宽=" + _navSplit.SplitterDistance + " 功能面板宽=" + (_rootSplit.Panel2Collapsed ? 0 : _rootSplit.Panel2.Width)
+                + " 两窗格分界=" + _panesSplit.SplitterDistance + "（" + swAll.ElapsedMilliseconds + " ms）"); sw.Restart();
+
             IconCache.Init();
             LeftPane.List.SmallImageList = IconCache.Small;
             LeftPane.List.LargeImageList = IconCache.Large;
@@ -5041,37 +5093,35 @@ namespace AfmEst
             ApplyThemeToAll();
             Log.Info("[启动] 主题 " + sw.ElapsedMilliseconds + " ms"); sw.Restart();
 
-            _rootSplit.Panel2Collapsed = !AppConfig.ShowFunctionPanel;
-            _panesSplit.Panel2Collapsed = !AppConfig.ShowSecondPane;
-            _navVisible = AppConfig.NavVisible;
-            _navSplit.Panel1Collapsed = !_navVisible;
-            if (AppConfig.WinMaximized) WindowState = FormWindowState.Maximized;
-
             BeginInvoke(new Action(delegate
             {
+                // 最大化是异步生效的，窗口真实宽度此时才确定；再算一次（幂等，几毫秒）
                 ApplySplitterPositions();
                 Log.Info("[启动] 进入首屏加载，已过 " + swAll.ElapsedMilliseconds + " ms"); sw.Restart();
                 string left = !string.IsNullOrEmpty(StartPath) ? StartPath : (AppConfig.RememberPath && Directory.Exists(AppConfig.LeftPath) ? AppConfig.LeftPath : Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
                 if (File.Exists(left)) left = Path.GetDirectoryName(left);
                 LeftPane.Navigate(left);
-                RightPane.Navigate(AppConfig.RememberPath && Directory.Exists(AppConfig.RightPath) ? AppConfig.RightPath : Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
                 if (!string.IsNullOrEmpty(LeftStartPath) && Directory.Exists(LeftStartPath)) LeftPane.Navigate(LeftStartPath);
-                if (!string.IsNullOrEmpty(RightStartPath) && Directory.Exists(RightStartPath)) RightPane.Navigate(RightStartPath);
                 LeftPane.SetActive(true);
                 RightPane.SetActive(false);
                 ActivePane = LeftPane;
                 // 左右窗格各自的列宽 / 列显隐 / 排序（互不影响）
                 LeftPane.ColumnVisibleState = AppConfig.VisibleLeft;
-                RightPane.ColumnVisibleState = AppConfig.VisibleRight;
                 LeftPane.ApplyColumnWidths(AppConfig.ColumnsLeft);
-                RightPane.ApplyColumnWidths(AppConfig.ColumnsRight);
                 LeftPane.SortState = AppConfig.SortLeft;
-                RightPane.SortState = AppConfig.SortRight;
                 LeftPane.ApplySortArrow();
+                UpdateStatus();
+                Log.Info("[启动] 左窗格就绪 " + sw.ElapsedMilliseconds + " ms"); sw.Restart();
+
+                RightPane.Navigate(AppConfig.RememberPath && Directory.Exists(AppConfig.RightPath) ? AppConfig.RightPath : Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
+                if (!string.IsNullOrEmpty(RightStartPath) && Directory.Exists(RightStartPath)) RightPane.Navigate(RightStartPath);
+                RightPane.ColumnVisibleState = AppConfig.VisibleRight;
+                RightPane.ApplyColumnWidths(AppConfig.ColumnsRight);
+                RightPane.SortState = AppConfig.SortRight;
                 RightPane.ApplySortArrow();
                 UpdateStatus();
                 UpdateMenuChecks();
-                Log.Info("[启动] 两侧窗格加载完成 " + sw.ElapsedMilliseconds + " ms");
+                Log.Info("[启动] 右窗格就绪 " + sw.ElapsedMilliseconds + " ms");
                 if (!string.IsNullOrEmpty(CrumbMenuPath)) LeftPane.CrumbMenuDemo(CrumbMenuPath, CrumbShotPath);
                 if (!string.IsNullOrEmpty(CrumbEditShot)) LeftPane.CrumbEditDemo(CrumbEditShot);
                 _preview.ShowPath(null);

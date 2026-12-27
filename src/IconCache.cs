@@ -116,13 +116,42 @@ namespace AfmEst
             }
         }
 
-        public static int Index(string path, bool isDir, bool large)        {
+        public static int Index(string path, bool isDir, bool large)
+        {
+            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
+            try { return IndexCore(path, isDir, large); }
+            finally
+            {
+                Ticks += System.Diagnostics.Stopwatch.GetTimestamp() - t0;
+                Calls++;
+            }
+        }
+
+        // 诊断用：累计取图标耗时/次数（读差值即可知道“建行”里有多少花在图标上）
+        public static long Ticks;
+        public static long Calls;
+
+        static int IndexCore(string path, bool isDir, bool large)
+        {
             var cache = large ? _largeKeys : _smallKeys;
             var list = large ? Large : Small;
-            // 文件夹一律按路径缓存：系统对用户目录、下载、桌面等给出的图标各不相同，
-            // 以前共用一个 "<dir>" 键会让所有文件夹都显示成第一个文件夹的图标。
-            string key = isDir ? "@" + (path ?? "").ToLowerInvariant() : KeyOf(path);
-            bool perPath = key.StartsWith("@");
+            // 文件夹的图标缓存键：
+            // 以前一律按路径缓存（每个文件夹一次 SHGetFileInfo），实测 65 项的用户目录光“建行”就要 221 ms，
+            // 而系统对普通文件夹返回的都是同一个图标。现在只有系统特殊文件夹（桌面/下载/文档/图片/音乐/视频/
+            // 用户目录…）和带 desktop.ini 自定义图标的文件夹才走专属图标，其余共用 "<dir>"。
+            string key;
+            bool perPath;
+            if (isDir)
+            {
+                string special = SpecialDirKey(path);
+                if (special != null) { key = "@" + special; perPath = true; }
+                else { key = "<dir>"; perPath = false; }
+            }
+            else
+            {
+                key = KeyOf(path);
+                perPath = key.StartsWith("@");
+            }
             lock (_lock)
             {
                 int idx;
@@ -139,7 +168,7 @@ namespace AfmEst
                 }
 
                 Icon icon = null;
-                if (isDir && Directory.Exists(path)) icon = Shell.GetPathIcon(path, large);
+                if (isDir && Directory.Exists(path) && perPath) icon = Shell.GetPathIcon(path, large);
                 else if (!isDir && File.Exists(path) && perPath)
                 {
                     // 快捷方式/可执行文件等：取真实文件图标（.lnk 会带回目标图标）
@@ -152,6 +181,65 @@ namespace AfmEst
                 if (icon == null) icon = SystemIcons.Application;
                 return AddTo(list, icon, cache, key);
             }
+        }
+
+        // 系统特殊文件夹才需要专属图标：命中返回规范化路径，否则 null
+        static readonly string[] _specialDirs = BuildSpecialDirs();
+
+        static string[] BuildSpecialDirs()
+        {
+            var list = new List<string>();
+            var kinds = new[]
+            {
+                Environment.SpecialFolder.DesktopDirectory, Environment.SpecialFolder.Desktop,
+                Environment.SpecialFolder.UserProfile, Environment.SpecialFolder.MyDocuments,
+                Environment.SpecialFolder.MyPictures, Environment.SpecialFolder.MyMusic,
+                Environment.SpecialFolder.MyVideos, Environment.SpecialFolder.Favorites,
+                Environment.SpecialFolder.ApplicationData, Environment.SpecialFolder.LocalApplicationData,
+                Environment.SpecialFolder.ProgramFiles, Environment.SpecialFolder.ProgramFilesX86,
+                Environment.SpecialFolder.Windows, Environment.SpecialFolder.System,
+                Environment.SpecialFolder.CommonDesktopDirectory, Environment.SpecialFolder.CommonDocuments,
+                Environment.SpecialFolder.CommonPictures, Environment.SpecialFolder.CommonMusic,
+                Environment.SpecialFolder.CommonVideos,
+            };
+            foreach (var k in kinds)
+            {
+                try
+                {
+                    string p = Environment.GetFolderPath(k);
+                    if (!string.IsNullOrEmpty(p)) list.Add(p.TrimEnd('\\').ToLowerInvariant());
+                }
+                catch { }
+            }
+            // 中文系统的“下载”目录：SpecialFolder 里没有稳定枚举值，直接按路径补
+            try
+            {
+                string up = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+                if (!string.IsNullOrEmpty(up))
+                {
+                    list.Add(Path.Combine(up, "Downloads").ToLowerInvariant());
+                    list.Add(Path.Combine(up, "下载").ToLowerInvariant());
+                }
+            }
+            catch { }
+            return list.ToArray();
+        }
+
+        static string SpecialDirKey(string dir)
+        {
+            if (string.IsNullOrEmpty(dir)) return null;
+            string p;
+            try { p = dir.TrimEnd('\\').ToLowerInvariant(); } catch { return null; }
+            if (p.Length == 2 && p[1] == ':') return p;      // 盘符根要有磁盘图标，不能退回文件夹图标
+            foreach (var s in _specialDirs)
+                if (string.Equals(s, p, StringComparison.Ordinal)) return p;
+            // 自带 desktop.ini 的文件夹会被系统显示成自定义图标，这种也走专属
+            try
+            {
+                if (File.Exists(Path.Combine(dir, "desktop.ini"))) return p;
+            }
+            catch { }
+            return null;
         }
 
         public static Image GetThumbnail(string path, int size)

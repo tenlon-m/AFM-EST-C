@@ -19,6 +19,7 @@ namespace AfmEst
         [STAThread]
         static int Main(string[] args)
         {
+            Boot.Restart();          // 静态字段要等第一次用到 Program 才开始计时，这里显式归零
             AppPaths.Init();
             if (args.Any(a => string.Equals(a, "--selftest", StringComparison.OrdinalIgnoreCase)))
                 return SelfTest.Run();
