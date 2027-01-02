@@ -88,6 +88,7 @@ namespace AfmEst
                 if (args.Any(a => string.Equals(a, "--probeui", StringComparison.OrdinalIgnoreCase))) form.ProbeUiShot = true;
                 if (args.Any(a => string.Equals(a, "--emptyflow", StringComparison.OrdinalIgnoreCase))) form.EmptyFlowTest = true;
                 if (args.Any(a => string.Equals(a, "--navdeltest", StringComparison.OrdinalIgnoreCase))) form.NavDeleteTest = true;
+                if (args.Any(a => string.Equals(a, "--navnewtest", StringComparison.OrdinalIgnoreCase))) form.NavNewTest = true;
                 if (args.Any(a => string.Equals(a, "--navdelui", StringComparison.OrdinalIgnoreCase))) form.NavDeleteUi = true;
                 if (args.Any(a => string.Equals(a, "--navdeluidark", StringComparison.OrdinalIgnoreCase))) { form.NavDeleteUi = true; form.NavDeleteUiDark = true; }
                 if (args.Any(a => string.Equals(a, "--probetime", StringComparison.OrdinalIgnoreCase))) form.ProbeTest = true;
@@ -132,6 +133,7 @@ namespace AfmEst
                     if (string.Equals(args[i], "--livesync", StringComparison.OrdinalIgnoreCase)) form.LiveSyncPath = args[i + 1];
                     if (string.Equals(args[i], "--navtest", StringComparison.OrdinalIgnoreCase)) form.NavTestPath = args[i + 1];
                     if (string.Equals(args[i], "--navcheck", StringComparison.OrdinalIgnoreCase)) form.NavCheckPath = args[i + 1];
+                    if (string.Equals(args[i], "--previewstay", StringComparison.OrdinalIgnoreCase)) form.PreviewStayPath = args[i + 1];
                     if (string.Equals(args[i], "--proptest", StringComparison.OrdinalIgnoreCase)) form.PropTestPath = args[i + 1];
                     if (string.Equals(args[i], "--navez", StringComparison.OrdinalIgnoreCase)) form.NavEzPath = args[i + 1];
                     if (string.Equals(args[i], "--bigdir", StringComparison.OrdinalIgnoreCase)) form.BigDirPath = args[i + 1];

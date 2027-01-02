@@ -186,29 +186,43 @@ namespace AfmEst
         {
             if (_tree == null || string.IsNullOrEmpty(path)) return;
             if (path == FilePane.ComputerPath || ShellNamespace.IsShellPath(path)) return;
-            TreeNode node = FindNodeByTag(path);
-            if (node == null)
+            // 同一路径在树里可能有多个镜像节点（快速访问 / 收藏夹 / 此电脑 分支各有一个），
+            // 以前只刷新第一个找到的，于是你看的那一个没更新，非得 F5 重建整棵树才出现
+            var nodes = new List<TreeNode>();
+            CollectNodesByTag(_tree.Nodes, path, nodes);
+            if (nodes.Count == 0)
             {
-                // 深层目录一般没有自己的节点：退而刷新最近的祖先节点（例如所在盘符）
+                // 深层目录可能还没有自己的节点：先让导航定位过去（按需逐级建节点并展开），再回来刷新
+                SyncNavSelection();
+                CollectNodesByTag(_tree.Nodes, path, nodes);
+            }
+            if (nodes.Count == 0)
+            {
+                // 仍然没有：退而刷新最近的祖先节点（例如所在盘符）
                 string probe = path;
-                for (int i = 0; i < 12 && node == null; i++)
+                for (int i = 0; i < 12 && nodes.Count == 0; i++)
                 {
                     probe = FsUtil.Parent(probe);
                     if (string.IsNullOrEmpty(probe)) break;
-                    node = FindNodeByTag(probe);
+                    CollectNodesByTag(_tree.Nodes, probe, nodes);
                 }
             }
-            if (node == null) return;
-            // 从没读过子目录、也不是展开状态：没有可刷新的内容
-            if (!node.IsExpanded && HasLoadingPlaceholder(node)) return;
-            try
+            if (nodes.Count == 0) return;
+            bool touched = false;
+            foreach (TreeNode node in nodes)
             {
-                bool wasExpanded = node.IsExpanded;
-                FillDriveNode(node);                       // 已读过的节点：收起时也重建，展开时不会看到旧内容
-                if (wasExpanded && node.Nodes.Count > 0) node.Expand();
-                SyncNavSelection();
+                // 从没读过子目录、也不是展开状态：内容根本不可见，没必要为它枚举目录
+                if (!node.IsExpanded && HasLoadingPlaceholder(node)) continue;
+                try
+                {
+                    bool wasExpanded = node.IsExpanded;
+                    FillDriveNode(node);                       // 已读过的节点：收起时也重建，展开时不会看到旧内容
+                    if (wasExpanded && node.Nodes.Count > 0) node.Expand();
+                    touched = true;
+                }
+                catch (Exception ex) { Log.Warn("刷新导航节点失败: " + ex.Message); }
             }
-            catch (Exception ex) { Log.Warn("刷新导航节点失败: " + ex.Message); }
+            if (touched) SyncNavSelection();
         }
 
         static Icon LoadAppIcon()
@@ -2799,6 +2813,186 @@ namespace AfmEst
             try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "navcheck.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
         }
 
+        // --navnewtest：走真实“新建文件夹”路径，核对导航树里当前目录节点是否立刻带出新文件夹、是否可见
+        public bool NavNewTest;
+
+        void RunNavNewTest()
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("新建文件夹→导航即时刷新自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            string root = @"D:\_navnew_test2";
+            try { if (Directory.Exists(root)) Directory.Delete(root, true); } catch { }
+            string dir = Path.Combine(root, Path.Combine("A", "B"));
+            Directory.CreateDirectory(dir);
+            try
+            {
+                // 场景1：深层目录靠自动定位进树（节点默认收起，和“双击进入子目录”一样）
+                LeftPane.Navigate(dir);
+                Pump(300);
+                SyncNavSelection();
+                Pump(400);
+                ReportNavNewState(sb, dir, "场景1 进入后");
+                LeftPane.SetActive(true);
+                LeftPane.CreateFolder();
+                Pump(700);
+                try { LeftPane.List.LabelEdit = false; } catch { }
+                ReportNavNewState(sb, dir, "场景1 新建后");
+
+                // 场景2：节点已被展开（点导航进来时会展开当前层）
+                TreeNode node = FindNodeByTag(dir);
+                if (node != null) { EnsureNavChildren(node); node.Expand(); Pump(250); }
+                LeftPane.CreateFolder();
+                Pump(700);
+                try { LeftPane.List.LabelEdit = false; } catch { }
+                ReportNavNewState(sb, dir, "场景2 展开状态下新建后");
+
+                // 场景3：同一路径有镜像节点（加进收藏夹后，收藏夹和此电脑分支各有一个）
+                AppConfig.Favorites.Add(dir);
+                BuildNavTree();
+                SyncNavSelection();
+                Pump(500);
+                LeftPane.CreateFolder();
+                Pump(700);
+                try { LeftPane.List.LabelEdit = false; } catch { }
+                ReportAllNavNodes(sb, dir, "场景3 收藏夹镜像节点");
+            }
+            catch (Exception ex) { sb.AppendLine("[异常] " + ex.Message); }
+            try
+            {
+                AppConfig.Favorites.RemoveAll(x => x.StartsWith(root, StringComparison.OrdinalIgnoreCase));
+                LeftPane.Navigate(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+                Pump(250);
+                Directory.Delete(root, true);
+            }
+            catch { }
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "navnewtest.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Close();
+        }
+
+        // 把所有 tag 等于 path 的节点都列出来（同一路径在快速访问 / 收藏夹 / 此电脑里可能各有一个）
+        void ReportAllNavNodes(System.Text.StringBuilder sb, string dir, string tag)
+        {
+            var found = new List<TreeNode>();
+            CollectNodesByTag(_tree.Nodes, dir, found);
+            sb.AppendLine(tag + "：共 " + found.Count + " 个节点");
+            foreach (TreeNode node in found)
+            {
+                int created = 0;
+                bool visible = false;
+                foreach (TreeNode c in node.Nodes)
+                {
+                    string t = Convert.ToString(c.Text);
+                    if (t.StartsWith("新建文件夹", StringComparison.Ordinal)) { created++; visible |= c.IsVisible; }
+                }
+                sb.AppendLine("  · " + NodePathText(node) + "：展开=" + node.IsExpanded + "，子节点=" + node.Nodes.Count
+                    + "，新建文件夹=" + created + "，其中可见=" + visible);
+            }
+        }
+
+        static string NodePathText(TreeNode node)
+        {
+            var parts = new List<string>();
+            TreeNode n = node;
+            while (n != null && !string.IsNullOrEmpty(Convert.ToString(n.Tag)))
+            {
+                parts.Insert(0, Convert.ToString(n.Text));
+                n = n.Parent;
+            }
+            string head = "";
+            if (parts.Count > 0) { head = parts[0]; parts.RemoveAt(0); }
+            return "(" + head + ") " + string.Join(" / ", parts.ToArray());
+        }
+
+        static void CollectNodesByTag(TreeNodeCollection nodes, string tag, List<TreeNode> found)
+        {
+            foreach (TreeNode n in nodes)
+            {
+                if (string.Equals(Convert.ToString(n.Tag), tag, StringComparison.OrdinalIgnoreCase)) found.Add(n);
+                if (n.Nodes.Count > 0) CollectNodesByTag(n.Nodes, tag, found);
+            }
+        }
+
+        void ReportNavNewState(System.Text.StringBuilder sb, string dir, string tag)
+        {
+            TreeNode node = FindNodeByTag(dir);
+            int n = node == null ? 0 : node.Nodes.Count;
+            bool expanded = node != null && node.IsExpanded;
+            int created = 0;
+            bool visible = false;
+            if (node != null)
+            {
+                foreach (TreeNode c in node.Nodes)
+                {
+                    string t = Convert.ToString(c.Text);
+                    if (t.StartsWith("新建文件夹", StringComparison.Ordinal)) { created++; visible |= c.IsVisible; }
+                }
+            }
+            sb.AppendLine(tag + "：节点" + (node == null ? "(未找到)" : "已找到") + "，展开=" + expanded
+                + "，子节点=" + n + "，新建文件夹=" + created + "，其中可见=" + visible);
+        }
+
+        // --previewstay <目录>：往当前目录里“外部”新增文件，正在看的预览不应被重建
+        public string PreviewStayPath;
+
+        void RunPreviewStayTest(string dir)
+        {
+            var sb = new System.Text.StringBuilder();
+            sb.AppendLine("预览稳定性自检  " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss"));
+            string work = Path.Combine(dir, "run_" + DateTime.Now.ToString("HHmmss"));
+            try { if (Directory.Exists(dir)) Directory.Delete(dir, true); } catch { }
+            try
+            {
+                Directory.CreateDirectory(work);
+                string a = Path.Combine(work, "预览保持.txt");
+                File.WriteAllText(a, "第一行\r\n第二行\r\n第三行\r\n", System.Text.Encoding.UTF8);
+                LeftPane.Navigate(work);
+                Pump(300);
+                ShowToolPanel(_tabPreview);
+                LeftPane.SetActive(true);
+                LeftPane.SelectPath(a);
+                Pump(700);
+                int c1 = _preview.RenderCount;
+                sb.AppendLine("初始预览：标题=“" + _preview.TitleForTest + "”，渲染次数=" + c1);
+
+                // 模拟“别的程序往这个目录里存了几个文件”
+                for (int i = 0; i < 3; i++)
+                    File.WriteAllText(Path.Combine(work, "外部新建" + i + ".txt"), "外部程序写入", System.Text.Encoding.UTF8);
+                Pump(1800);
+                int c2 = _preview.RenderCount;
+                sb.AppendLine("外部新增 3 个文件后：窗格条目=" + LeftPane.List.Items.Count
+                    + "，标题=“" + _preview.TitleForTest + "”，渲染次数=" + c2
+                    + (c2 == c1 ? "  [通过] 预览没有被重建" : "  [失败] 预览被重建了 " + (c2 - c1) + " 次"));
+                var sel = LeftPane.GetSelectedItems();
+                sb.AppendLine("选中项仍是原文件：" + (sel.Count == 1 && string.Equals(sel[0].FullPath, a, StringComparison.OrdinalIgnoreCase)));
+
+                // 预览的文件本身变了：应当重建
+                File.WriteAllText(a, "第一行\r\n第二行\r\n第三行\r\n第四行（被外部追加）\r\n", System.Text.Encoding.UTF8);
+                Pump(1200);
+                int c3 = _preview.RenderCount;
+                sb.AppendLine("原文件被外部改写后：渲染次数=" + c3 + (c3 > c2 ? "  [通过] 内容变了会重建" : "  [失败] 内容变了却没重建"));
+
+                // 刷新按钮：强制重建
+                _preview.ForceRefreshForTest();
+                Pump(300);
+                int c4 = _preview.RenderCount;
+                sb.AppendLine("点预览栏“刷新”：渲染次数=" + c4 + (c4 > c3 ? "  [通过]" : "  [失败]"));
+            }
+            catch (Exception ex) { sb.AppendLine("[异常] " + ex.Message); }
+            try
+            {
+                LeftPane.Navigate(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
+                Pump(250);
+                for (int i = 0; i < 5 && Directory.Exists(dir); i++)
+                {
+                    try { Directory.Delete(dir, true); } catch { Pump(150); }
+                }
+            }
+            catch { }
+            sb.AppendLine("测试目录已清理：" + !Directory.Exists(dir));
+            try { File.WriteAllText(Path.Combine(AppPaths.DataDir, "previewstay.txt"), sb.ToString(), System.Text.Encoding.UTF8); } catch { }
+            Close();
+        }
+
         // --dctest：深度清理逻辑自检（在临时目录模拟回收站结构，不碰真实回收站）
         public bool DcTest;
         // --updatetest：检查在线更新链路（只读 version.txt，不下载不替换）+ 核对版本号显示
@@ -2934,8 +3128,11 @@ namespace AfmEst
             sb.AppendLine("【4】删后导航里同名字符串：" + (string.IsNullOrEmpty(menuAfter) ? "（已无此节点）  [通过]" : menuAfter + "  [需检查]"));
 
             // 收尾：窗格还停在测试根目录里会把自己锁住，先离开再删
-            try { LeftPane.Navigate(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)); Application.DoEvents(); } catch { }
-            try { Directory.Delete(root, true); } catch { }
+            try { LeftPane.Navigate(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile)); Pump(200); } catch { }
+            for (int i = 0; i < 5 && Directory.Exists(root); i++)
+            {
+                try { Directory.Delete(root, true); } catch { Pump(150); }
+            }
             sb.AppendLine();
             sb.AppendLine("测试目录已清理：" + !Directory.Exists(root));
 
@@ -5264,6 +5461,8 @@ namespace AfmEst
                 if (DcTest) { RunDcTest(); return; }
                 if (UpdateTest) { RunUpdateTest(); return; }
                 if (NavDeleteTest) { RunNavDeleteTest(); return; }
+                if (NavNewTest) { RunNavNewTest(); return; }
+                if (!string.IsNullOrEmpty(PreviewStayPath)) { RunPreviewStayTest(PreviewStayPath); return; }
                 if (NavDeleteUi) { RunNavDeleteUi(); return; }
                 if (UiShot) { RunUiShot(); return; }
                 if (EmptyFlowTest) { RunEmptyFlowTest(); return; }

@@ -18,6 +18,10 @@ namespace AfmEst
         ToolStrip _bar;
         Panel _host;
         string _path;
+        // 上一次真正渲染的文件标识（路径 + 大小 + 修改时间）：用来判断“还是同一个没变的文件”
+        string _stampPath;
+        long _stampLen;
+        DateTime _stampTime;
         Image _image;
         bool _zoomFit = true;
         Panel _imgView;                 // 图片预览视口（装绘制区 + 两个滚动条）
@@ -133,7 +137,7 @@ namespace AfmEst
             _bar.Padding = new Padding(4, 1, 4, 1);
             _bar.Items.Add(BarButton("\uE8E5", "打开", delegate { if (_path != null) Shell.Open(_path); }));
             _bar.Items.Add(BarButton("\uE8C8", "复制路径", delegate { if (_path != null) Shell.CopyText(_path); }));
-            _bar.Items.Add(BarButton("\uE72C", "刷新", delegate { ShowPath(_path); }));
+            _bar.Items.Add(BarButton("\uE72C", "刷新", delegate { ShowPathForce(_path); }));
             _bar.Items.Add(new ToolStripSeparator());
             _bar.Items.Add(BarButton("\uE71E", "适应窗口", delegate { _zoomFit = true; ApplyImageMode(); }));
             _bar.Items.Add(BarButton("\uE8A3", "原始大小", delegate { _zoomFit = false; ApplyImageMode(); }));
@@ -289,7 +293,7 @@ namespace AfmEst
             _bar.Renderer = new FlatToolStripRenderer();
             _bar.ForeColor = Theme.P.Text;
             UpdateWrapVisual();
-            if (_path != null) ShowPath(_path);
+            if (_path != null) ShowPathForce(_path);
         }
 
         void ClearHost()
@@ -310,26 +314,72 @@ namespace AfmEst
 
         public void ShowPath(string path)
         {
+            ShowPath(path, false);
+        }
+
+        // 强制重建（刷新按钮、换主题时用）
+        void ShowPathForce(string path)
+        {
+            ShowPath(path, true);
+        }
+
+        // 同一个文件、内容没变时直接返回：窗格因为“别的程序往目录里存了个文件”而刷新时会重发一次选中，
+        // 以前这里会清空重建 —— 正在看的图片缩放/滚动位置、文本滚动、视频播放进度全丢。
+        bool SameAsShown(string path)
+        {
+            try
+            {
+                if (Directory.Exists(path))
+                    return string.Equals(_stampPath, path, StringComparison.OrdinalIgnoreCase) && _stampLen < 0;
+                var fi = new FileInfo(path);
+                if (!fi.Exists) return false;
+                return string.Equals(_stampPath, path, StringComparison.OrdinalIgnoreCase)
+                       && fi.Length == _stampLen
+                       && fi.LastWriteTimeUtc == _stampTime;
+            }
+            catch { return false; }
+        }
+
+        // 自检用：真正渲染了几次（同一文件没变时不应该增加）、当前标题、强制重建一次
+        public int RenderCount;
+        public string TitleForTest { get { return _title == null ? "" : _title.Text; } }
+        public void ForceRefreshForTest() { ShowPathForce(_path); }
+
+        void ShowPath(string path, bool force)
+        {
+            if (!force && !string.IsNullOrEmpty(path) && string.Equals(path, _path, StringComparison.OrdinalIgnoreCase)
+                && SameAsShown(path))
+                return;
+            RenderCount++;
             _path = path;
             _legacyToken++;
             ClearHost();
             if (string.IsNullOrEmpty(path))
             {
+                _stampPath = null;
                 _title.Text = "预览";
                 ShowHint("选择文件以查看预览");
                 return;
             }
             if (Directory.Exists(path))
             {
+                _stampPath = path; _stampLen = -1; _stampTime = DateTime.MinValue;
                 ShowFolder(path);
                 return;
             }
             if (!File.Exists(path))
             {
+                _stampPath = null;
                 _title.Text = Path.GetFileName(path);
                 ShowHint("文件不存在或已被移动");
                 return;
             }
+            try
+            {
+                var fi = new FileInfo(path);
+                _stampPath = path; _stampLen = fi.Length; _stampTime = fi.LastWriteTimeUtc;
+            }
+            catch { _stampPath = null; }
 
             _title.Text = Path.GetFileName(path) + "   ·   " + Fmt.Size(new FileInfo(path).Length);
             string ext = Path.GetExtension(path).ToLowerInvariant();
